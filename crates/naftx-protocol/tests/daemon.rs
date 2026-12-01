@@ -1,14 +1,18 @@
 //! End to end: a real daemon on a loopback socket, driven by the real client.
 
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use naftx_core::agent::fake::FakeAgent;
 use naftx_protocol::client::{Client, ClientError, connect_local};
 use naftx_protocol::discovery::DaemonFile;
 use naftx_protocol::server::Daemon;
-use naftx_protocol::{AgentKind, ClientMessage, Role, ServerEvent};
+use naftx_protocol::{
+    AgentChange, AgentKind, ChoiceKind, ClientMessage, Role, ServerEvent, SessionInterface,
+    TurnOutcome,
+};
 
 struct TestDaemon {
     home: tempfile::TempDir,
@@ -19,6 +23,11 @@ struct TestDaemon {
 
 impl TestDaemon {
     fn start() -> Self {
+        Self::launch(None)
+    }
+
+    /// With an idle limit, the daemon behaves as one started for an app.
+    fn launch(idle_limit: Option<Duration>) -> Self {
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
         let repo = git2::Repository::init(project.path()).unwrap();
@@ -37,7 +46,12 @@ impl TestDaemon {
                 .build()
                 .unwrap();
             runtime.block_on(async {
-                let daemon = Daemon::bind(&path, 0).await.unwrap();
+                // Claude is replaced by a scripted agent.
+                let agent = Arc::new(FakeAgent::default());
+                let mut daemon = Daemon::bind_with(&path, 0, agent).await.unwrap();
+                if let Some(limit) = idle_limit {
+                    daemon = daemon.stop_with_apps(limit);
+                }
                 assert!(daemon.local_addr().ip().is_loopback());
                 ready_tx.send(()).unwrap();
                 daemon.run(std::future::pending()).await.unwrap();
@@ -239,6 +253,82 @@ fn runs_an_agent_in_an_isolated_worktree() {
 }
 
 #[test]
+fn a_paired_device_drives_an_agent_and_approves_its_actions() {
+    let daemon = TestDaemon::start();
+    let (device, _) = daemon.pair();
+    let thread = daemon.client.create_thread("", daemon.project()).unwrap();
+    let mut events = daemon.client.subscribe().unwrap();
+
+    let session = device
+        .start_session(&thread.id, AgentKind::Claude, 0, 0)
+        .unwrap();
+    assert_eq!(session.interface, SessionInterface::Agent);
+    assert_eq!(device.sessions().unwrap(), std::slice::from_ref(&session));
+    // It is not a terminal.
+    assert_eq!(status(device.send_input(&session.id, "y\n")), 404);
+
+    let sent = device.prompt(&session.id, "edit").unwrap();
+    assert_eq!(sent.role, Role::User);
+
+    let request = loop {
+        if let ServerEvent::Agent {
+            change: AgentChange::PermissionRequested { request },
+            ..
+        } = events.next_event().unwrap()
+        {
+            break request;
+        }
+    };
+    // A client that connects now still sees what is waiting.
+    let state = daemon.client.agent_state(&session.id).unwrap();
+    assert!(state.busy);
+    assert_eq!(state.permissions, std::slice::from_ref(&request));
+    assert_eq!(status(device.prompt(&session.id, "more")), 409);
+
+    let allow = request
+        .choices
+        .iter()
+        .find(|choice| choice.kind == ChoiceKind::AllowOnce)
+        .unwrap();
+    assert_eq!(
+        status(device.answer_permission(&session.id, &request.id, "other")),
+        400
+    );
+    device
+        .answer_permission(&session.id, &request.id, &allow.id)
+        .unwrap();
+
+    let mut seen = state.seq;
+    loop {
+        if let ServerEvent::Agent { seq, change, .. } = events.next_event().unwrap() {
+            if seq <= state.seq {
+                continue;
+            }
+            assert_eq!(seq, seen + 1, "changes are numbered without gaps");
+            seen = seq;
+            if let AgentChange::TurnEnded { outcome, .. } = change {
+                assert_eq!(outcome, TurnOutcome::Completed);
+                break;
+            }
+        }
+    }
+    let bodies: Vec<_> = device
+        .messages(&thread.id)
+        .unwrap()
+        .into_iter()
+        .map(|message| message.body)
+        .collect();
+    assert_eq!(bodies.last().unwrap(), "Done.");
+
+    device.cancel_turn(&session.id).unwrap();
+    device.kill_session(&session.id).unwrap();
+    assert!(device.sessions().unwrap().is_empty());
+    assert_eq!(status(device.agent_state(&session.id)), 404);
+    let deletion = device.delete_thread(&thread.id).unwrap();
+    assert!(!deletion.agent_history_retained);
+}
+
+#[test]
 fn serves_the_pwa_with_a_strict_policy() {
     let daemon = TestDaemon::start();
     let base = daemon.client.base_url();
@@ -267,6 +357,65 @@ fn serves_the_pwa_with_a_strict_policy() {
     );
     let missing = agent.get(format!("{base}/api/nope")).call().unwrap();
     assert_eq!(missing.status(), 404);
+}
+
+#[test]
+fn a_managed_daemon_stops_only_when_the_last_app_leaves() {
+    // Long enough that only leaving can be what stops it.
+    let mut daemon = TestDaemon::launch(Some(Duration::from_secs(600)));
+    let (device, _) = daemon.pair();
+    // A phone that stays connected does not keep it running.
+    let _phone = device.subscribe().unwrap();
+    assert_eq!(status(device.leave()), 403);
+    let first = daemon.client.subscribe().unwrap();
+    let mut second = daemon.client.subscribe().unwrap();
+    // An agent in the middle of a reply must not keep it running either.
+    let thread = daemon.client.create_thread("", daemon.project()).unwrap();
+    let session = daemon
+        .client
+        .start_session(&thread.id, AgentKind::Claude, 0, 0)
+        .unwrap();
+    daemon.client.prompt(&session.id, "wait").unwrap();
+
+    daemon.client.leave().unwrap();
+    drop(first);
+    second.send(&ClientMessage::Ping).unwrap();
+    // Events about the new thread and its agent arrive first.
+    while second.next_event().unwrap() != ServerEvent::Pong {}
+    assert!(daemon.client.threads().is_ok());
+
+    assert!(daemon.client.agent_state(&session.id).unwrap().busy);
+    daemon.client.leave().unwrap();
+    drop(second);
+    daemon.thread.take().unwrap().join().unwrap();
+    assert!(DaemonFile::read(daemon.home.path()).is_none());
+}
+
+#[test]
+fn a_managed_daemon_survives_a_reconnect_but_not_a_lost_app() {
+    let limit = Duration::from_secs(3);
+    let mut daemon = TestDaemon::launch(Some(limit));
+    let (device, _) = daemon.pair();
+    let _phone = device.subscribe().unwrap();
+
+    drop(daemon.client.subscribe().unwrap());
+    std::thread::sleep(Duration::from_millis(500));
+    let app = daemon.client.subscribe().unwrap();
+    std::thread::sleep(limit + Duration::from_secs(1));
+    assert!(daemon.client.threads().is_ok());
+
+    // The app vanishes without saying goodbye, as in a crash.
+    let lost = Instant::now();
+    drop(app);
+    daemon.thread.take().unwrap().join().unwrap();
+    assert!(lost.elapsed() >= limit);
+}
+
+#[test]
+fn a_managed_daemon_that_no_app_reaches_stops() {
+    let mut daemon = TestDaemon::launch(Some(Duration::from_secs(1)));
+    daemon.thread.take().unwrap().join().unwrap();
+    assert!(DaemonFile::read(daemon.home.path()).is_none());
 }
 
 #[test]

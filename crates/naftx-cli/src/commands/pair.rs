@@ -2,9 +2,9 @@
 
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use clap::Subcommand;
-use naftx_protocol::client::{Client, ensure_daemon};
+use naftx_protocol::client::{Client, connect_local, ensure_daemon};
 use qrcode::QrCode;
 use qrcode::render::unicode::Dense1x2;
 
@@ -41,23 +41,28 @@ fn render_qr(text: &str) -> Result<String> {
 }
 
 pub fn run(home: &Path, args: Args) -> Result<()> {
-    let client = ensure_daemon(home)?;
     match args.action {
         Some(Action::List) => {
-            for device in client.devices()? {
+            for device in ensure_daemon(home)?.devices()? {
                 println!("{}  {}", device.id, device.name);
             }
         }
         Some(Action::Revoke { device_id }) => {
-            client.revoke_device(&device_id)?;
+            ensure_daemon(home)?.revoke_device(&device_id)?;
             println!("Revoked {device_id}");
         }
         None => {
-            let base = match &args.url {
-                // Refuses a cleartext public address before a code is issued.
-                Some(url) => Client::new(url, "")?.base_url().to_owned(),
-                None => client.base_url().to_owned(),
+            // Refuses a cleartext public address before anything else.
+            let public = match &args.url {
+                Some(url) => Some(Client::new(url, "")?.base_url().to_owned()),
+                None => None,
             };
+            // A device needs a daemon that stays up, so none is started here.
+            let client = connect_local(home).context(
+                "open NAFTX Code first, or run `naftx daemon` to serve without \
+                 the app, then pair again",
+            )?;
+            let base = public.unwrap_or_else(|| client.base_url().to_owned());
             let code = client.start_pairing()?;
             let link = pairing_link(&base, &code.code);
             println!("{}", render_qr(&link)?);

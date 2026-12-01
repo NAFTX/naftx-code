@@ -3,14 +3,18 @@
 //! Methods are synchronous and may block on disk or process I/O; async callers
 //! run them on a blocking thread. Changes are broadcast as [`EngineEvent`]s.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use crate::agent::{
+    AgentBackend, AgentEvent, AgentManager, AgentState, AgentUpdate, ClaudeBackend,
+};
 use crate::config::{self, Config};
 use crate::db::{self, Db, DeviceRecord, MessageRecord, Role, ThreadRecord};
 use crate::pty::{AgentCommand, SessionEvent, SessionInfo, SessionManager, TerminalSize};
@@ -29,6 +33,7 @@ pub enum EngineEvent {
     SettingsChanged(Config),
     DeviceRevoked { device_id: String },
     Session(SessionEvent),
+    Agent(AgentUpdate),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,13 +41,18 @@ pub struct ThreadDeletion {
     /// Set when the thread's worktree was left on disk, normally because it
     /// holds uncommitted work.
     pub worktree_retained: Option<PathBuf>,
+    /// The agent could not be made to erase its own transcript of the thread.
+    pub agent_history_retained: bool,
 }
 
 pub struct Engine {
     home: PathBuf,
     config: Mutex<Config>,
-    db: Db,
+    db: Arc<Db>,
     sessions: SessionManager,
+    agents: AgentManager,
+    /// Serializes starting an agent with deleting its thread, by thread id.
+    thread_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     events: broadcast::Sender<EngineEvent>,
 }
 
@@ -54,6 +64,42 @@ fn now_ms() -> i64 {
 
 fn new_id() -> String {
     Uuid::new_v4().to_string()
+}
+
+fn message_record(thread_id: &str, role: Role, body: &str) -> MessageRecord {
+    MessageRecord {
+        id: new_id(),
+        thread_id: thread_id.to_owned(),
+        role,
+        body: body.to_owned(),
+        created_at_ms: now_ms(),
+    }
+}
+
+/// Saves what an agent reports and passes it on to clients.
+fn relay(db: &Db, events: &broadcast::Sender<EngineEvent>, event: AgentEvent) {
+    let event = match event {
+        AgentEvent::Session(event) => EngineEvent::Session(event),
+        AgentEvent::Update(update) => EngineEvent::Agent(update),
+        AgentEvent::Message {
+            thread_id,
+            role,
+            body,
+        } => {
+            let message = message_record(&thread_id, role, &body);
+            match db.insert_message(&message) {
+                Ok(()) => EngineEvent::MessageAdded(message),
+                // The thread was deleted while the agent was still talking.
+                Err(CoreError::NotFound(_)) => return,
+                Err(err) => {
+                    eprintln!("naftxd: could not save an agent message: {err}");
+                    return;
+                }
+            }
+        }
+    };
+    // Sending fails only when nobody is subscribed.
+    let _ = events.send(event);
 }
 
 fn require_text(field: &str, value: &str, max: usize) -> Result<()> {
@@ -69,20 +115,31 @@ fn require_text(field: &str, value: &str, max: usize) -> Result<()> {
 impl Engine {
     /// Opens (or initializes) the state stored under `home`.
     pub fn open(home: &Path) -> Result<Self> {
+        Self::open_with(home, Arc::new(ClaudeBackend))
+    }
+
+    /// Like [`Engine::open`], reaching agents through `backend`.
+    pub fn open_with(home: &Path, backend: Arc<dyn AgentBackend>) -> Result<Self> {
         fsutil::create_private_dir(home)?;
         let config = Config::load(&home.join(config::FILE_NAME))?;
-        let db = Db::open(&home.join(db::FILE_NAME))?;
+        let db = Arc::new(Db::open(&home.join(db::FILE_NAME))?);
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let session_events = events.clone();
         let sessions = SessionManager::new(move |event| {
             // Sending fails only when nobody is subscribed.
             let _ = session_events.send(EngineEvent::Session(event));
         });
+        let (agent_db, agent_events) = (db.clone(), events.clone());
+        let agents = AgentManager::new(backend, move |event| {
+            relay(&agent_db, &agent_events, event);
+        });
         Ok(Self {
             home: home.to_owned(),
             config: Mutex::new(config),
             db,
             sessions,
+            agents,
+            thread_locks: Mutex::default(),
             events,
         })
     }
@@ -171,11 +228,31 @@ impl Engine {
         Ok(thread)
     }
 
-    /// Stops the thread's agents, hard-deletes its records and removes its
-    /// worktree if that loses no work.
+    fn thread_lock(&self, thread_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .thread_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        locks.entry(thread_id.to_owned()).or_default().clone()
+    }
+
+    /// Stops the thread's agents, asks them to erase their transcripts,
+    /// hard-deletes its records and removes its worktree if that loses no work.
     pub fn delete_thread(&self, id: &str) -> Result<ThreadDeletion> {
+        let lock = self.thread_lock(id);
+        let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         let thread = self.db.thread(id)?;
         self.sessions.kill_thread(id);
+        self.agents.stop_thread(id);
+        // Asked first, while it is still known which transcripts are this
+        // thread's.
+        let history = self.db.agent_sessions(id)?;
+        let agent_history_retained = !history.is_empty()
+            && self
+                .agents
+                .delete_history(&self.home, &history)
+                .inspect_err(|err| eprintln!("naftxd: agent history was kept: {err}"))
+                .is_err();
         self.db.delete_thread(id)?;
         self.emit(EngineEvent::ThreadDeleted {
             thread_id: id.to_owned(),
@@ -185,6 +262,7 @@ impl Engine {
         let removed = worktree::remove_if_clean(Path::new(&thread.project_path), &worktrees, id);
         Ok(ThreadDeletion {
             worktree_retained: removed.err().map(|_| worktrees.join(id)),
+            agent_history_retained,
         })
     }
 
@@ -195,13 +273,7 @@ impl Engine {
 
     pub fn add_message(&self, thread_id: &str, role: Role, body: &str) -> Result<MessageRecord> {
         require_text("message", body, MAX_BODY_BYTES)?;
-        let message = MessageRecord {
-            id: new_id(),
-            thread_id: thread_id.to_owned(),
-            role,
-            body: body.to_owned(),
-            created_at_ms: now_ms(),
-        };
+        let message = message_record(thread_id, role, body);
         self.db.insert_message(&message)?;
         self.emit(EngineEvent::MessageAdded(message.clone()));
         Ok(message)
@@ -220,7 +292,7 @@ impl Engine {
         self.home.join("worktrees")
     }
 
-    /// Launches an agent in the thread's isolated worktree.
+    /// Launches a program in a terminal in the thread's isolated worktree.
     pub fn start_session(
         &self,
         thread_id: &str,
@@ -228,18 +300,77 @@ impl Engine {
         size: TerminalSize,
     ) -> Result<SessionInfo> {
         require_text("program", &command.program, MAX_TITLE_BYTES)?;
+        let (thread_id, worktree) = self.worktree_for(thread_id)?;
+        self.sessions.spawn(&thread_id, command, &worktree, size)
+    }
+
+    fn worktree_for(&self, thread_id: &str) -> Result<(String, PathBuf)> {
         let thread = self.db.thread(thread_id)?;
         let worktree = worktree::ensure(
             Path::new(&thread.project_path),
             &self.worktrees_dir(),
             &thread.id,
         )?;
-        self.sessions
-            .spawn(&thread.id, command, &worktree.path, size)
+        Ok((thread.id, worktree.path))
     }
 
+    /// Terminal sessions: raw input and resizing.
     pub fn sessions(&self) -> &SessionManager {
         &self.sessions
+    }
+
+    /// Starts Claude in the thread's isolated worktree, or returns the session
+    /// it already has. Blocks until it is ready for a prompt.
+    pub fn start_agent(&self, thread_id: &str) -> Result<SessionInfo> {
+        let lock = self.thread_lock(thread_id);
+        let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let (thread_id, worktree) = self.worktree_for(thread_id)?;
+        self.agents.start(&thread_id, &worktree)
+    }
+
+    /// Every running session, terminal and agent alike.
+    pub fn list_sessions(&self) -> Vec<SessionInfo> {
+        let mut list = self.sessions.list();
+        list.extend(self.agents.list());
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+        list
+    }
+
+    pub fn stop_session(&self, session_id: &str) -> Result<()> {
+        if self.agents.contains(session_id) {
+            self.agents.stop(session_id)
+        } else {
+            self.sessions.kill(session_id)
+        }
+    }
+
+    /// Saves a message from the user and sends it to the agent.
+    pub fn prompt_agent(&self, session_id: &str, text: &str) -> Result<MessageRecord> {
+        require_text("message", text, MAX_BODY_BYTES)?;
+        let (thread_id, agent_session_id) = self.agents.identify(session_id)?;
+        self.agents.prompt(session_id, text, || {
+            self.db.add_agent_session(&thread_id, &agent_session_id)?;
+            self.add_message(&thread_id, Role::User, text)
+        })
+    }
+
+    pub fn agent_state(&self, session_id: &str) -> Result<AgentState> {
+        self.agents.state(session_id)
+    }
+
+    /// Answers an approval request with one of the choices it offered.
+    pub fn respond_permission(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        choice_id: &str,
+    ) -> Result<()> {
+        self.agents.respond(session_id, request_id, choice_id)
+    }
+
+    /// Abandons the agent's turn in progress; the session stays open.
+    pub fn cancel_turn(&self, session_id: &str) -> Result<()> {
+        self.agents.cancel(session_id)
     }
 
     pub fn add_device(&self, name: &str, token_hash: &str) -> Result<DeviceRecord> {
@@ -271,6 +402,7 @@ impl Engine {
 
     /// Stops all agent processes.
     pub fn shutdown(&self) {
+        self.agents.stop_all();
         self.sessions.kill_all();
     }
 }

@@ -19,11 +19,11 @@ use naftx_core::pty::{AgentCommand, TerminalSize};
 
 use super::auth::{self, LocalOnly, Principal};
 use super::error::{Failure, blocking};
-use super::{AppState, convert, pwa, ws};
+use super::{AppState, convert, lifetime, pwa, ws};
 use crate::{
-    AgentKind, CreateThread, Device, Health, Message, PROTOCOL_VERSION, PairRequest, PairResponse,
-    PairingCode, PostMessage, SERVICE_NAME, Session, SessionInput, SessionSize, Settings,
-    StartSession, Thread, ThreadDeletion, UpdateTelemetry,
+    AgentKind, AgentPrompt, AgentState, CreateThread, Device, Health, Message, PROTOCOL_VERSION,
+    PairRequest, PairResponse, PairingCode, PermissionAnswer, PostMessage, SERVICE_NAME, Session,
+    SessionInput, SessionSize, Settings, StartSession, Thread, ThreadDeletion, UpdateTelemetry,
 };
 
 type Reply<T> = Result<Json<T>, Failure>;
@@ -54,7 +54,15 @@ pub(super) fn router(state: Arc<AppState>) -> Router {
         .route("/sessions/{session}", delete(kill_session))
         .route("/sessions/{session}/input", post(session_input))
         .route("/sessions/{session}/resize", post(resize_session))
+        .route("/sessions/{session}/agent", get(agent_state))
+        .route("/sessions/{session}/prompt", post(prompt))
+        .route(
+            "/sessions/{session}/permissions/{request}",
+            post(answer_permission),
+        )
+        .route("/sessions/{session}/cancel", post(cancel_turn))
         .route("/shutdown", post(shutdown))
+        .route("/leave", post(leave))
         .route("/events", any(ws::upgrade))
         .fallback(unknown_endpoint)
         .layer(map_response(no_store));
@@ -168,6 +176,7 @@ async fn delete_thread(
         worktree_retained: deletion
             .worktree_retained
             .map(|path| path.display().to_string()),
+        agent_history_retained: deletion.agent_history_retained,
     }))
 }
 
@@ -206,7 +215,7 @@ async fn delete_message(
 }
 
 async fn sessions(_: Principal, State(state): App) -> Json<Vec<Session>> {
-    let running = state.engine.sessions().list();
+    let running = state.engine.list_sessions();
     Json(running.into_iter().map(convert::session).collect())
 }
 
@@ -217,7 +226,10 @@ async fn start_session(
     Json(request): Json<StartSession>,
 ) -> Reply<Session> {
     let command = match request.agent {
-        AgentKind::Claude => AgentCommand::new("claude", []),
+        AgentKind::Claude => {
+            let info = blocking(&state, move |engine| engine.start_agent(&thread_id)).await?;
+            return Ok(Json(convert::session(info)));
+        }
         AgentKind::Codex => AgentCommand::new("codex", []),
         AgentKind::Custom { program, args } => {
             if principal != Principal::Local {
@@ -262,11 +274,57 @@ async fn resize_session(
 }
 
 async fn kill_session(_: Principal, State(state): App, Path(session_id): Path<String>) -> Empty {
-    blocking(&state, move |engine| engine.sessions().kill(&session_id)).await?;
+    blocking(&state, move |engine| engine.stop_session(&session_id)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn agent_state(
+    _: Principal,
+    State(state): App,
+    Path(session_id): Path<String>,
+) -> Reply<AgentState> {
+    let current = blocking(&state, move |engine| engine.agent_state(&session_id)).await?;
+    Ok(Json(convert::agent_state(current)))
+}
+
+async fn prompt(
+    _: Principal,
+    State(state): App,
+    Path(session_id): Path<String>,
+    Json(request): Json<AgentPrompt>,
+) -> Reply<Message> {
+    let record = blocking(&state, move |engine| {
+        engine.prompt_agent(&session_id, &request.text)
+    })
+    .await?;
+    Ok(Json(convert::message(record)))
+}
+
+async fn answer_permission(
+    _: Principal,
+    State(state): App,
+    Path((session_id, request_id)): Path<(String, String)>,
+    Json(answer): Json<PermissionAnswer>,
+) -> Empty {
+    blocking(&state, move |engine| {
+        engine.respond_permission(&session_id, &request_id, &answer.choice_id)
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn cancel_turn(_: Principal, State(state): App, Path(session_id): Path<String>) -> Empty {
+    blocking(&state, move |engine| engine.cancel_turn(&session_id)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn shutdown(_: LocalOnly, State(state): App) -> StatusCode {
     state.shutdown.send_replace(true);
+    StatusCode::NO_CONTENT
+}
+
+/// A local app is closing.
+async fn leave(_: LocalOnly, State(state): App) -> StatusCode {
+    lifetime::leave(&state);
     StatusCode::NO_CONTENT
 }

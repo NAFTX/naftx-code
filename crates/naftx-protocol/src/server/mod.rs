@@ -7,6 +7,7 @@
 mod auth;
 mod convert;
 mod error;
+mod lifetime;
 mod pwa;
 mod routes;
 mod ws;
@@ -17,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use naftx_core::agent::{AgentBackend, ClaudeBackend};
 use naftx_core::daemon::Engine;
 use naftx_core::{CoreError, fsutil};
 use tokio::net::TcpListener;
@@ -26,6 +28,8 @@ use crate::discovery::{DAEMON_FILE, DaemonFile};
 
 /// How long open requests may take to finish during shutdown.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// How long a daemon started for an app waits without one before stopping.
+const APP_IDLE_LIMIT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
@@ -44,6 +48,7 @@ pub(crate) struct AppState {
     pub(crate) auth: auth::Auth,
     /// Becomes `true` once shutdown has been requested.
     pub(crate) shutdown: watch::Sender<bool>,
+    pub(crate) lifetime: lifetime::Lifetime,
 }
 
 /// A bound daemon that has published its [`DaemonFile`] but is not yet serving.
@@ -58,13 +63,22 @@ pub struct Daemon {
 impl Daemon {
     /// `port` 0 picks a free port.
     pub async fn bind(home: &Path, port: u16) -> Result<Self, ServerError> {
+        Self::bind_with(home, port, Arc::new(ClaudeBackend)).await
+    }
+
+    /// Like [`Daemon::bind`], reaching agents through `backend`.
+    pub async fn bind_with(
+        home: &Path,
+        port: u16,
+        backend: Arc<dyn AgentBackend>,
+    ) -> Result<Self, ServerError> {
         // Bind first: a second daemon must fail before it touches any state.
         let requested = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
         let listener = TcpListener::bind(requested)
             .await
             .map_err(|source| ServerError::Bind { port, source })?;
         let address = listener.local_addr()?;
-        let engine = Arc::new(Engine::open(home)?);
+        let engine = Arc::new(Engine::open_with(home, backend)?);
 
         let token = auth::random_token()?;
         let file = DaemonFile {
@@ -79,6 +93,7 @@ impl Daemon {
             engine,
             auth: auth::Auth::new(&token),
             shutdown: watch::Sender::new(false),
+            lifetime: lifetime::Lifetime::default(),
         });
         Ok(Self {
             listener,
@@ -91,6 +106,14 @@ impl Daemon {
 
     pub fn local_addr(&self) -> SocketAddr {
         self.address
+    }
+
+    /// Marks a daemon that was started on an app's behalf: it stops when the
+    /// last local app closes, or after `idle_limit` without one. Without this
+    /// it runs until told to stop.
+    pub fn stop_with_apps(self, idle_limit: Duration) -> Self {
+        self.state.lifetime.stop_with_apps(idle_limit);
+        self
     }
 
     /// Serves until `shutdown` resolves or a local client asks the daemon to stop.
@@ -119,6 +142,11 @@ impl Daemon {
         tokio::spawn(async move {
             shutdown.await;
             stop.send_replace(true);
+        });
+        let unused = state.clone();
+        tokio::spawn(async move {
+            lifetime::idle(&unused).await;
+            unused.shutdown.send_replace(true);
         });
 
         let router = routes::router(state.clone());
@@ -167,12 +195,16 @@ async fn termination_signal() {
 }
 
 /// Runs the daemon in the foreground until interrupted or told to stop.
-pub fn run_blocking(home: &Path, port: u16) -> Result<(), ServerError> {
+/// With `with_apps`, it also stops once no local app is using it.
+pub fn run_blocking(home: &Path, port: u16, with_apps: bool) -> Result<(), ServerError> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let daemon = Daemon::bind(home, port).await?;
+        let mut daemon = Daemon::bind(home, port).await?;
+        if with_apps {
+            daemon = daemon.stop_with_apps(APP_IDLE_LIMIT);
+        }
         println!("naftxd listening on http://{}", daemon.local_addr());
         daemon.run(termination_signal()).await
     })

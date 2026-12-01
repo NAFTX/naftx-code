@@ -1,6 +1,10 @@
 //! The view model: a pure projection of daemon state, independent of GPUI.
 
-use naftx_protocol::{Message, ServerEvent, Settings, Thread};
+use std::collections::HashMap;
+
+use naftx_protocol::{
+    AgentState, Message, ServerEvent, Session, SessionInterface, Settings, Thread,
+};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum Connection {
@@ -11,11 +15,13 @@ pub enum Connection {
 }
 
 /// Follow-up work the UI must do after a state change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     None,
     /// Fetch the selected thread's messages.
     LoadMessages,
+    /// Fetch what this agent session is doing; changes to it were missed.
+    LoadAgent(String),
     /// Events were dropped; fetch everything again.
     Resync,
 }
@@ -80,6 +86,10 @@ pub struct ViewState {
     pub selected: Option<String>,
     /// Messages of the selected thread, oldest first.
     pub messages: Vec<Message>,
+    /// Running sessions.
+    pub sessions: Vec<Session>,
+    /// What each agent session is doing, by session id.
+    pub agents: HashMap<String, AgentState>,
 }
 
 impl ViewState {
@@ -105,6 +115,64 @@ impl ViewState {
 
     pub fn disconnected(&mut self, reason: String) {
         self.connection = Connection::Offline(reason);
+        // Whatever was running may have changed by the time we are back.
+        self.sessions.clear();
+        self.agents.clear();
+    }
+
+    pub fn replace_sessions(&mut self, sessions: Vec<Session>) {
+        self.agents
+            .retain(|id, _| sessions.iter().any(|session| &session.id == id));
+        self.sessions = sessions;
+    }
+
+    pub fn add_session(&mut self, session: Session) {
+        if !self.sessions.iter().any(|s| s.id == session.id) {
+            self.sessions.push(session);
+        }
+    }
+
+    pub fn remove_session(&mut self, session_id: &str) {
+        self.sessions.retain(|session| session.id != session_id);
+        self.agents.remove(session_id);
+    }
+
+    /// The agent session of a thread, if one is running.
+    pub fn agent_session(&self, thread_id: &str) -> Option<&Session> {
+        self.sessions.iter().find(|session| {
+            session.thread_id == thread_id && session.interface == SessionInterface::Agent
+        })
+    }
+
+    pub fn selected_agent(&self) -> Option<&Session> {
+        self.agent_session(self.selected.as_deref()?)
+    }
+
+    /// The selected thread's agent turn, if there is anything of it to show.
+    pub fn live_turn(&self) -> Option<&AgentState> {
+        let state = self.agents.get(&self.selected_agent()?.id)?;
+        let visible = state.busy || !state.text.is_empty() || !state.permissions.is_empty();
+        visible.then_some(state)
+    }
+
+    pub fn needs_approval(&self, thread_id: &str) -> bool {
+        self.agents
+            .values()
+            .any(|state| state.thread_id == thread_id && !state.permissions.is_empty())
+    }
+
+    /// Applies a fetched agent state unless newer changes have already arrived.
+    pub fn agent_loaded(&mut self, state: AgentState) {
+        if !self.sessions.iter().any(|s| s.id == state.session_id) {
+            return;
+        }
+        let newer = self
+            .agents
+            .get(&state.session_id)
+            .is_none_or(|current| state.seq >= current.seq);
+        if newer {
+            self.agents.insert(state.session_id.clone(), state);
+        }
     }
 
     pub fn replace_threads(&mut self, threads: Vec<Thread>) -> Effect {
@@ -184,11 +252,29 @@ impl ViewState {
             }
             ServerEvent::SettingsChanged { settings } => self.settings = Some(settings),
             ServerEvent::Lagged { .. } => return Effect::Resync,
-            // Terminal output is not rendered by this shell yet.
+            ServerEvent::SessionStarted { session } => self.add_session(session),
+            ServerEvent::SessionExited { session_id, .. } => self.remove_session(&session_id),
+            ServerEvent::Agent {
+                session_id,
+                thread_id,
+                seq,
+                change,
+            } => {
+                let state = self
+                    .agents
+                    .entry(session_id.clone())
+                    .or_insert_with(|| AgentState {
+                        session_id: session_id.clone(),
+                        thread_id,
+                        ..AgentState::default()
+                    });
+                if !state.apply(seq, change) {
+                    return Effect::LoadAgent(session_id);
+                }
+            }
+            // Terminal output is not rendered by this app yet.
             ServerEvent::Ready { .. }
-            | ServerEvent::SessionStarted { .. }
             | ServerEvent::SessionOutput { .. }
-            | ServerEvent::SessionExited { .. }
             | ServerEvent::Pong
             | ServerEvent::Error { .. } => {}
         }
@@ -199,7 +285,7 @@ impl ViewState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use naftx_protocol::Role;
+    use naftx_protocol::{AgentChange, Role};
 
     fn settings(answered: bool) -> Settings {
         Settings {
@@ -298,6 +384,67 @@ mod tests {
         assert_eq!(update("t", &["x", "c"]), ListChange::Reset(2));
         // Another thread starts over even if its rows look like an extension.
         assert_eq!(update("u", &["x", "c", "d"]), ListChange::Reset(3));
+    }
+
+    fn session(id: &str, thread_id: &str) -> Session {
+        Session {
+            id: id.into(),
+            thread_id: thread_id.into(),
+            program: "claude".into(),
+            worktree_path: "/w".into(),
+            interface: SessionInterface::Agent,
+        }
+    }
+
+    fn change(state: &mut ViewState, seq: u64, change: AgentChange) -> Effect {
+        state.apply(ServerEvent::Agent {
+            session_id: "s".into(),
+            thread_id: "a".into(),
+            seq,
+            change,
+        })
+    }
+
+    #[test]
+    fn follows_an_agent_turn_and_asks_for_missed_changes() {
+        let mut state = ViewState::default();
+        state.connected(settings(true), vec![thread("a", 1)]);
+        state.apply(ServerEvent::SessionStarted {
+            session: session("s", "a"),
+        });
+        assert!(state.live_turn().is_none());
+
+        change(&mut state, 1, AgentChange::TurnStarted);
+        change(&mut state, 2, AgentChange::Text { text: "Hi".into() });
+        assert_eq!(state.live_turn().unwrap().text, "Hi");
+
+        let missed = change(&mut state, 5, AgentChange::TextCommitted);
+        assert_eq!(missed, Effect::LoadAgent("s".into()));
+        state.agent_loaded(AgentState {
+            session_id: "s".into(),
+            thread_id: "a".into(),
+            seq: 5,
+            busy: true,
+            text: "later".into(),
+            ..AgentState::default()
+        });
+        assert_eq!(state.live_turn().unwrap().text, "later");
+
+        // A reply that arrives late must not undo newer changes.
+        state.agent_loaded(AgentState {
+            session_id: "s".into(),
+            seq: 3,
+            ..AgentState::default()
+        });
+        assert_eq!(state.live_turn().unwrap().text, "later");
+
+        state.apply(ServerEvent::SessionExited {
+            session_id: "s".into(),
+            thread_id: "a".into(),
+            exit_code: None,
+        });
+        assert!(state.selected_agent().is_none());
+        assert!(state.agents.is_empty());
     }
 
     #[test]

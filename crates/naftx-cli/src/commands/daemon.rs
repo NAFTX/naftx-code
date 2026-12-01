@@ -10,6 +10,9 @@ pub struct Args {
     /// Loopback port [default: $NAFTX_PORT or 4747]
     #[arg(long)]
     port: Option<u16>,
+    /// Passed by clients that start the daemon themselves: stop with the apps.
+    #[arg(long, hide = true)]
+    managed: bool,
     #[command(subcommand)]
     action: Option<Action>,
 }
@@ -26,7 +29,7 @@ pub fn run(home: &Path, args: Args) -> Result<()> {
     match args.action {
         None => {
             let port = args.port.unwrap_or_else(discovery::default_port);
-            server::run_blocking(home, port)?;
+            server::run_blocking(home, port, args.managed)?;
         }
         Some(Action::Status) => {
             let client = connect_local(home)?;

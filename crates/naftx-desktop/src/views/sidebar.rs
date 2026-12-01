@@ -15,6 +15,9 @@ pub fn pane(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement + use<> 
     let selected = shell.state.selected.as_deref();
     let rows = shell.state.threads.iter().map(|thread| {
         let active = selected == Some(thread.id.as_str());
+        let waiting = shell.state.needs_approval(&thread.id).then(|| {
+            super::label("Waiting for your approval").text_color(theme::color(theme::ACCENT_HOVER))
+        });
         let id = thread.id.clone();
         div()
             .id(gpui_kit::SharedString::from(thread.id.clone()))
@@ -31,6 +34,7 @@ pub fn pane(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement + use<> 
             .hover(|style| style.bg(theme::color(theme::BORDER)))
             .child(div().text_sm().truncate().child(thread.title.clone()))
             .child(super::label(thread.project_path.clone()).truncate())
+            .children(waiting)
             .on_click(cx.listener(move |this, _, window, cx| this.select_thread(&id, window, cx)))
     });
 

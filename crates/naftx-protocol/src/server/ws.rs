@@ -12,6 +12,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use super::auth::{self, Principal};
 use super::error::{Failure, blocking};
+use super::lifetime::Present;
 use super::{AppState, convert};
 use crate::{ClientMessage, PROTOCOL_VERSION, ServerEvent};
 
@@ -94,6 +95,8 @@ async fn serve(state: Arc<AppState>, mut socket: WebSocket) {
         send(&mut socket, &ServerEvent::Error { error }).await;
         return;
     };
+    // Counted before `Ready`, so a client that has seen it is known to be here.
+    let _present = (principal == Principal::Local).then(|| Present::new(state.clone()));
     let ready = ServerEvent::Ready {
         protocol_version: PROTOCOL_VERSION,
     };

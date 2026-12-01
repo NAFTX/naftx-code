@@ -3,8 +3,8 @@ use std::sync::Arc;
 use naftx_protocol::client::Client;
 
 use crate::records::{
-    ChatMessage, DaemonHealth, FfiError, RunningSession, SupportedAgent, ThreadRemoval,
-    ThreadSummary,
+    AgentSnapshot, ChatMessage, DaemonHealth, FfiError, RunningSession, SupportedAgent,
+    ThreadRemoval, ThreadSummary,
 };
 
 type Result<T> = std::result::Result<T, FfiError>;
@@ -70,6 +70,11 @@ impl NaftxClient {
         Ok(self.inner.delete_message(&thread_id, &message_id)?)
     }
 
+    /// Every running session on the daemon.
+    pub fn list_sessions(&self) -> Result<Vec<RunningSession>> {
+        Ok(self.inner.sessions()?.into_iter().map(Into::into).collect())
+    }
+
     pub fn start_session(
         &self,
         thread_id: String,
@@ -89,6 +94,32 @@ impl NaftxClient {
 
     pub fn stop_session(&self, session_id: String) -> Result<()> {
         Ok(self.inner.kill_session(&session_id)?)
+    }
+
+    /// What an agent session is doing now.
+    pub fn agent_snapshot(&self, session_id: String) -> Result<AgentSnapshot> {
+        Ok(self.inner.agent_state(&session_id)?.into())
+    }
+
+    /// Sends a prompt to an agent session.
+    pub fn send_prompt(&self, session_id: String, text: String) -> Result<ChatMessage> {
+        Ok(self.inner.prompt(&session_id, &text)?.into())
+    }
+
+    pub fn answer_approval(
+        &self,
+        session_id: String,
+        request_id: String,
+        choice_id: String,
+    ) -> Result<()> {
+        Ok(self
+            .inner
+            .answer_permission(&session_id, &request_id, &choice_id)?)
+    }
+
+    /// Abandons the agent's turn in progress; the session stays open.
+    pub fn cancel_turn(&self, session_id: String) -> Result<()> {
+        Ok(self.inner.cancel_turn(&session_id)?)
     }
 }
 
