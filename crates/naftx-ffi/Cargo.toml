@@ -1,0 +1,31 @@
+[package]
+name = "naftx-ffi"
+description = "uniffi bindings exposing the NAFTX Code client to Swift and Kotlin."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+# Not inherited from the workspace: uniffi's generated scaffolding requires `unsafe`.
+[lints.rust]
+unsafe_code = "allow"
+
+[lib]
+crate-type = ["staticlib", "cdylib", "lib"]
+
+[features]
+# Pulls in the binding generator, which mobile library builds do not need.
+bindgen = ["uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[dependencies]
+naftx-protocol = { workspace = true, features = ["client"] }
+thiserror.workspace = true
+uniffi.workspace = true

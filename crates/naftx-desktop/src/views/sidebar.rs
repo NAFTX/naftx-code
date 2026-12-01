@@ -1,0 +1,73 @@
+//! Left pane: threads.
+
+use gpui_kit::component::Disableable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::{
+    Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, div, px,
+};
+
+use crate::app::Shell;
+use crate::state::Connection;
+use crate::theme;
+
+pub fn pane(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement + use<> {
+    let selected = shell.state.selected.as_deref();
+    let rows = shell.state.threads.iter().map(|thread| {
+        let active = selected == Some(thread.id.as_str());
+        let id = thread.id.clone();
+        div()
+            .id(gpui_kit::SharedString::from(thread.id.clone()))
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .border_1()
+            .border_color(theme::color(if active {
+                theme::ACCENT
+            } else {
+                theme::PANEL
+            }))
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::color(theme::BORDER)))
+            .child(div().text_sm().truncate().child(thread.title.clone()))
+            .child(super::label(thread.project_path.clone()).truncate())
+            .on_click(cx.listener(move |this, _, _, cx| this.select_thread(&id, cx)))
+    });
+
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .w(px(260.))
+        .h_full()
+        .gap_3()
+        .p_3()
+        .bg(theme::color(theme::PANEL))
+        .border_r_1()
+        .border_color(theme::color(theme::BORDER))
+        .child(
+            div()
+                .text_lg()
+                .text_color(theme::color(theme::ACCENT))
+                .child("NAFTX Code"),
+        )
+        .child(
+            Button::new("new-thread")
+                .label("New thread")
+                .primary()
+                .disabled(shell.state.connection != Connection::Online)
+                .on_click(cx.listener(|this, _, _, cx| this.new_thread(cx))),
+        )
+        .child(super::label("Threads"))
+        .child(
+            div()
+                .id("threads")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .gap_1()
+                .overflow_y_scroll()
+                .children(rows),
+        )
+}

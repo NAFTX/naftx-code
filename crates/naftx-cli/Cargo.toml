@@ -1,0 +1,29 @@
+[package]
+name = "naftx-cli"
+description = "The `naftx` command line interface."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "naftx"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+naftx-core.workspace = true
+naftx-extensions.workspace = true
+naftx-protocol = { workspace = true, features = ["client", "server"] }
+qrcode.workspace = true
+rpassword.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

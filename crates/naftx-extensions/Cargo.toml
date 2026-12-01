@@ -1,0 +1,26 @@
+[package]
+name = "naftx-extensions"
+description = "Unified Agent Skills and MCP server management for NAFTX Code."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+keyring.workspace = true
+serde.workspace = true
+serde_norway.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+junction.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
