@@ -26,6 +26,8 @@ use url::BaseUrl;
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// Starting an agent, or erasing its history, waits on another program.
 const AGENT_TIMEOUT: Duration = Duration::from_secs(90);
+/// A closing app does not wait long for a daemon that is not answering.
+const LEAVE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 
 pub type Result<T> = std::result::Result<T, ClientError>;
@@ -334,6 +336,20 @@ impl Client {
 
     pub fn shutdown(&self) -> Result<()> {
         self.post("/api/shutdown", &()).map(drop)
+    }
+
+    /// Tells the daemon that this local app is closing. A daemon started on an
+    /// app's behalf then stops as soon as no local event stream is left; any
+    /// other keeps running. Call it before dropping the app's [`EventStream`].
+    pub fn leave(&self) -> Result<()> {
+        let request = self.agent.post(self.url("/api/leave"));
+        let response = request
+            .config()
+            .timeout_global(Some(LEAVE_TIMEOUT))
+            .build()
+            .header("authorization", self.bearer())
+            .send_json(());
+        check(response.map_err(transport)?).map(drop)
     }
 
     /// Opens the live event stream.

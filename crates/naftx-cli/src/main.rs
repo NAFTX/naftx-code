@@ -20,7 +20,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run naftxd in the foreground, or control a running one.
+    /// Run naftxd in the foreground until stopped, or control a running one.
     Daemon(commands::daemon::Args),
     /// Pair a phone or another client by QR code.
     Pair(commands::pair::Args),

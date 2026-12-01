@@ -29,7 +29,7 @@ fn main() -> Result<()> {
     let initial_thread = parse_args(&args)?;
     let home = discovery::home_dir().context("no home directory; set NAFTX_HOME")?;
     // Connects to naftxd, starting it if necessary, without blocking the UI.
-    let updates = backend::spawn(home);
+    let (updates, daemon) = backend::spawn(home);
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -40,6 +40,12 @@ fn main() -> Result<()> {
                 if cx.windows().is_empty() {
                     cx.quit();
                 }
+            })
+            .detach();
+            cx.on_app_quit(move |_| {
+                // Done here, not in the returned future, which has a deadline.
+                daemon.close();
+                async {}
             })
             .detach();
 

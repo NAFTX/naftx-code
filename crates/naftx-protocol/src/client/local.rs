@@ -87,8 +87,10 @@ fn spawn(home: &Path) -> Result<Child> {
     let mut failure = String::new();
     for (program, args) in candidates() {
         let mut command = Command::new(&program);
-        command.args(args).env(HOME_ENV, home);
-        // Detached, so closing the client leaves the daemon and its agents running.
+        // `--managed`: started on our behalf, so it stops when the apps close.
+        command.args(args).arg("--managed").env(HOME_ENV, home);
+        // Detached from this console, to outlive a short command that opens
+        // an app. If none connects, it stops by itself.
         match spawn_detached(&mut command) {
             Ok(child) => return Ok(child),
             Err(err) => failure = format!("could not run {}: {err}", program.display()),

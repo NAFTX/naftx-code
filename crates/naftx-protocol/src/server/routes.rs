@@ -19,7 +19,7 @@ use naftx_core::pty::{AgentCommand, TerminalSize};
 
 use super::auth::{self, LocalOnly, Principal};
 use super::error::{Failure, blocking};
-use super::{AppState, convert, pwa, ws};
+use super::{AppState, convert, lifetime, pwa, ws};
 use crate::{
     AgentKind, AgentPrompt, AgentState, CreateThread, Device, Health, Message, PROTOCOL_VERSION,
     PairRequest, PairResponse, PairingCode, PermissionAnswer, PostMessage, SERVICE_NAME, Session,
@@ -62,6 +62,7 @@ pub(super) fn router(state: Arc<AppState>) -> Router {
         )
         .route("/sessions/{session}/cancel", post(cancel_turn))
         .route("/shutdown", post(shutdown))
+        .route("/leave", post(leave))
         .route("/events", any(ws::upgrade))
         .fallback(unknown_endpoint)
         .layer(map_response(no_store));
@@ -319,5 +320,11 @@ async fn cancel_turn(_: Principal, State(state): App, Path(session_id): Path<Str
 
 async fn shutdown(_: LocalOnly, State(state): App) -> StatusCode {
     state.shutdown.send_replace(true);
+    StatusCode::NO_CONTENT
+}
+
+/// A local app is closing.
+async fn leave(_: LocalOnly, State(state): App) -> StatusCode {
+    lifetime::leave(&state);
     StatusCode::NO_CONTENT
 }

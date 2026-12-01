@@ -2,9 +2,11 @@
 
 use std::net::TcpListener;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use naftx_protocol::client::connect_local;
 
 fn free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -46,14 +48,87 @@ fn auto_started_daemon_does_not_hold_the_callers_output() {
     let port = free_port();
     let _stop = StopOnDrop(home.path(), port);
 
+    // Listing devices starts the daemon if need be.
+    let listed = naftx(home.path(), port, &["pair", "list"]);
+    assert!(listed.status.success(), "{listed:?}");
+
+    // The daemon outlives the command that started it.
+    assert!(running(home.path(), port));
+}
+
+#[test]
+fn pairing_needs_a_daemon_that_is_already_running() {
+    let home = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let _stop = StopOnDrop(home.path(), port);
+
+    let refused = naftx(home.path(), port, &["pair"]);
+    assert!(!refused.status.success());
+    let reason = String::from_utf8_lossy(&refused.stderr);
+    assert!(reason.contains("naftx daemon"), "{reason}");
+    assert!(!running(home.path(), port));
+
+    assert!(naftx(home.path(), port, &["pair", "list"]).status.success());
     let paired = naftx(home.path(), port, &["pair"]);
     assert!(paired.status.success(), "{paired:?}");
     let text = String::from_utf8_lossy(&paired.stdout);
     assert!(text.contains(&format!("http://127.0.0.1:{port}/#pair=")));
+}
 
-    // The daemon outlives the command that started it.
-    let status = naftx(home.path(), port, &["daemon", "status"]);
-    assert!(status.status.success(), "{status:?}");
+/// Does what a desktop app does between opening and closing.
+fn open_and_close_an_app(home: &Path) {
+    let client = connect_local(home).unwrap();
+    let events = client.subscribe().unwrap();
+    client.leave().unwrap();
+    drop(events);
+}
+
+fn running(home: &Path, port: u16) -> bool {
+    naftx(home, port, &["daemon", "status"]).status.success()
+}
+
+#[test]
+fn an_auto_started_daemon_stops_when_the_app_closes() {
+    let home = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let _stop = StopOnDrop(home.path(), port);
+    assert!(naftx(home.path(), port, &["pair", "list"]).status.success());
+
+    open_and_close_an_app(home.path());
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while running(home.path(), port) {
+        assert!(Instant::now() < deadline, "the daemon kept running");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn a_daemon_run_from_a_terminal_outlives_the_app() {
+    let home = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_naftx"))
+        .args(["daemon"])
+        .env("NAFTX_HOME", home.path())
+        .env("NAFTX_PORT", port.to_string())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    {
+        let _stop = StopOnDrop(home.path(), port);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while connect_local(home.path()).is_err() {
+            assert!(Instant::now() < deadline, "the daemon did not start");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        open_and_close_an_app(home.path());
+
+        // Long enough for a daemon that was going to stop to have done so.
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(running(home.path(), port));
+    }
+    assert!(daemon.wait().unwrap().success());
 }
 
 #[test]
