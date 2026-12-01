@@ -1,35 +1,85 @@
 name: CI
 
+# Runs where a result can change a decision:
+#   * for pull requests, not for every push;
+#   * build jobs are skipped when only documentation or change files changed;
+#   * drafts wait until they are marked ready;
+#   * formatting gates the slower builds;
+#   * a newer commit cancels the run for the older one.
+#
+# Branch protection should require only the `CI passed` job. Do not add a path
+# filter to `pull_request`: a workflow that never starts reports no status, which
+# would leave a required check pending forever.
 on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  # Pull requests can only reuse build caches saved on main, so main is built
+  # when dependencies change.
   push:
     branches: [main]
-  pull_request:
+    paths: ["Cargo.lock", "rust-toolchain.toml"]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  fmt:
-    name: Format
+  changes:
+    name: Detect changes
+    # Merging a release changes only version numbers, already checked on its
+    # pull request.
+    if: >-
+      !github.event.pull_request.draft &&
+      !contains(github.event.head_commit.message, 'chore: prepare release')
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The pull request's merge commit and its base.
+          fetch-depth: 2
+          persist-credentials: false
+      - id: diff
+        shell: bash
+        run: |
+          code=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            files=$(git diff --name-only HEAD^1 HEAD)
+            # Skip only if every changed file is documentation or release notes.
+            if ! grep -qvE '\.md$|^LICENSE$|^\.changeset/' <<< "$files"; then
+              code=false
+            fi
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
+  format:
+    name: Format
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      # Installs the toolchain pinned in rust-toolchain.toml.
       - run: rustup toolchain install
       - run: cargo fmt --check
 
   verify:
     name: Lint and test (${{ matrix.os }})
+    needs: format
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -38,15 +88,21 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install GPUI system libraries
-        if: runner.os == 'Linux'
+      - uses: ./.github/actions/verify
+
+  passed:
+    name: CI passed
+    needs: [changes, format, verify]
+    # `always()` so that a failed dependency fails this job instead of skipping
+    # it, since a skipped required check counts as success.
+    if: always() && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to have passed or been skipped
+        env:
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+          RESULTS: ${{ toJSON(needs.*.result) }}
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends \
-            libfontconfig-dev libfreetype-dev libvulkan-dev libwayland-dev \
-            libx11-xcb-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libzstd-dev pkg-config
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+          echo "$RESULTS"
+          [ "$FAILED" = false ]
