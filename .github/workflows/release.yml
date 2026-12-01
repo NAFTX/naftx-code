@@ -53,6 +53,9 @@ jobs:
             cp "target/release/$binary$suffix" "dist/$name/"
           done
           cp LICENSE "dist/$name/"
+          # The Claude adapter, pinned and checksummed, ships beside naftxd.
+          scripts/fetch-claude-adapter.sh "dist/$name"
+          cp -r third-party "dist/$name/"
           cd dist
           if [ "$RUNNER_OS" = Windows ]; then
             archive="$name.zip"

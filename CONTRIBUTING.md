@@ -8,6 +8,19 @@ cargo clippy --workspace -- -D warnings
 cargo test --workspace
 ```
 
+## Running Claude from a source build
+
+`naftxd` looks for the Claude adapter beside itself. Fetch the pinned version
+into `target/debug` once, and again after it changes:
+
+```sh
+scripts/fetch-claude-adapter.sh                  # or pass target/release
+```
+
+You also need Claude Code installed and signed in (`claude auth login`). Set
+`NAFTX_CLAUDE_ADAPTER` or `CLAUDE_CODE_EXECUTABLE` to use other copies. Tests
+use a scripted agent and need neither.
+
 ## Change files
 
 A release happens only when there is a change file to release. If your pull
