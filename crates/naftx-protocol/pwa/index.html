@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#08080a">
+  <meta name="color-scheme" content="dark">
+  <title>NAFTX Code</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <header>
+    <button id="back" type="button" hidden>Back</button>
+    <h1 id="title">NAFTX Code</h1>
+    <span id="status" role="status">Offline</span>
+  </header>
+
+  <main>
+    <section id="unpaired" hidden>
+      <h2>Pair this device</h2>
+      <p>On the computer running NAFTX Code, run <code>naftx pair</code> and scan the QR code.</p>
+      <form id="pair-form">
+        <label>Pairing code <input id="pair-code" autocomplete="off" autocapitalize="none" required></label>
+        <label>Device name <input id="pair-name" value="Mobile browser" maxlength="64" required></label>
+        <button type="submit">Pair</button>
+      </form>
+    </section>
+
+    <section id="threads" hidden>
+      <ul id="thread-list"></ul>
+      <p id="no-threads" hidden>No threads yet. Run <code>naftx .</code> inside a project.</p>
+    </section>
+
+    <section id="conversation" hidden>
+      <ol id="messages"></ol>
+      <form id="composer">
+        <input id="draft" placeholder="Message" autocomplete="off" aria-label="Message">
+        <button type="submit">Send</button>
+      </form>
+    </section>
+
+    <p id="error" role="alert" hidden></p>
+  </main>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,49 @@
+name: Release PR
+
+# When change files reach main, opens or updates the pull request that bumps the
+# version and writes the changelog. Nothing is published here.
+on:
+  push:
+    branches: [main]
+    paths: [".changeset/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-pr
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare release pull request
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Knope compares the version with earlier release tags.
+          fetch-depth: 0
+      # Merging a release deletes the change files, which also matches the
+      # path filter above.
+      - name: Look for pending changes
+        id: changes
+        run: |
+          if compgen -G ".changeset/*.md" > /dev/null; then
+            echo "pending=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.changes.outputs.pending == 'true'
+        uses: ./.github/actions/install-knope
+      - name: Open or update the pull request
+        if: steps.changes.outputs.pending == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          knope prepare-release

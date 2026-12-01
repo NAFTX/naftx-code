@@ -1,0 +1,140 @@
+//! Isolated git worktrees, one per thread, kept outside the user's checkout.
+
+use std::path::{Path, PathBuf};
+
+use git2::{BranchType, Repository, StatusOptions, WorktreeAddOptions, WorktreePruneOptions};
+
+use crate::{CoreError, Result, fsutil};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Worktree {
+    pub name: String,
+    pub path: PathBuf,
+    pub branch: String,
+}
+
+fn describe(worktrees_dir: &Path, id: &str) -> Result<Worktree> {
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err(CoreError::Invalid(format!("invalid worktree id `{id}`")));
+    }
+    Ok(Worktree {
+        name: format!("naftx-{id}"),
+        path: worktrees_dir.join(id),
+        branch: format!("naftx/{id}"),
+    })
+}
+
+/// Returns the worktree for `id`, creating it from the repository's `HEAD` on
+/// a `naftx/<id>` branch if it does not exist yet.
+pub fn ensure(project: &Path, worktrees_dir: &Path, id: &str) -> Result<Worktree> {
+    let worktree = describe(worktrees_dir, id)?;
+    if worktree.path.exists() {
+        Repository::open(&worktree.path)?;
+        return Ok(worktree);
+    }
+
+    let repo = Repository::discover(project)?;
+    fsutil::create_private_dir(worktrees_dir)?;
+
+    // A registration whose directory was removed by hand would block re-adding.
+    if let Ok(stale) = repo.find_worktree(&worktree.name) {
+        stale.prune(None)?;
+    }
+
+    let branch = match repo.find_branch(&worktree.branch, BranchType::Local) {
+        Ok(existing) => existing,
+        Err(_) => {
+            let head = repo.head()?.peel_to_commit()?;
+            repo.branch(&worktree.branch, &head, false)?
+        }
+    };
+    let mut options = WorktreeAddOptions::new();
+    options.reference(Some(branch.get()));
+    repo.worktree(&worktree.name, &worktree.path, Some(&options))?;
+    Ok(worktree)
+}
+
+/// Removes a clean worktree. The branch, and so any commits made on it, is kept.
+///
+/// Returns [`CoreError::DirtyWorktree`] rather than discarding uncommitted work.
+pub fn remove_if_clean(project: &Path, worktrees_dir: &Path, id: &str) -> Result<()> {
+    let worktree = describe(worktrees_dir, id)?;
+    if !worktree.path.exists() {
+        return Ok(());
+    }
+    {
+        let checkout = Repository::open(&worktree.path)?;
+        let mut options = StatusOptions::new();
+        options.include_untracked(true).recurse_untracked_dirs(true);
+        if !checkout.statuses(Some(&mut options))?.is_empty() {
+            return Err(CoreError::DirtyWorktree(worktree.path));
+        }
+    }
+    let repo = Repository::discover(project)?;
+    let registered = repo.find_worktree(&worktree.name)?;
+    let mut options = WorktreePruneOptions::new();
+    options.valid(true).working_tree(true);
+    registered.prune(Some(&mut options))?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use git2::Signature;
+
+    /// A repository with one commit.
+    pub(crate) fn init_repo(dir: &Path) {
+        let repo = Repository::init(dir).unwrap();
+        std::fs::write(dir.join("README.md"), "hello\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("README.md")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let author = Signature::now("Test", "test@example.invalid").unwrap();
+        repo.commit(Some("HEAD"), &author, &author, "init", &tree, &[])
+            .unwrap();
+    }
+
+    #[test]
+    fn creates_reuses_and_removes_a_worktree() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        init_repo(project.path());
+        let root = home.path().join("worktrees");
+
+        let created = ensure(project.path(), &root, "abc").unwrap();
+        assert!(created.path.join("README.md").is_file());
+        assert_eq!(ensure(project.path(), &root, "abc").unwrap(), created);
+
+        remove_if_clean(project.path(), &root, "abc").unwrap();
+        assert!(!created.path.exists());
+
+        // The branch survives, so the worktree can be recreated on it.
+        let repo = Repository::open(project.path()).unwrap();
+        assert!(repo.find_branch("naftx/abc", BranchType::Local).is_ok());
+        ensure(project.path(), &root, "abc").unwrap();
+    }
+
+    #[test]
+    fn refuses_to_remove_uncommitted_work() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        init_repo(project.path());
+        let root = home.path().join("worktrees");
+        let created = ensure(project.path(), &root, "abc").unwrap();
+        std::fs::write(created.path.join("notes.txt"), "unsaved").unwrap();
+
+        assert!(matches!(
+            remove_if_clean(project.path(), &root, "abc"),
+            Err(CoreError::DirtyWorktree(_))
+        ));
+        assert!(created.path.join("notes.txt").is_file());
+    }
+
+    #[test]
+    fn rejects_ids_that_could_escape_the_worktree_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(ensure(dir.path(), dir.path(), "../x").is_err());
+    }
+}

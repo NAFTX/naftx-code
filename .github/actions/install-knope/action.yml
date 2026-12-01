@@ -1,0 +1,19 @@
+name: Install Knope
+description: Downloads a pinned Knope release for Linux and verifies its checksum.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        # Update both together.
+        VERSION: 0.24.0
+        SHA256: 256a1e8bfafb63f49e8b649243767aae0f43c1a8f109a69a251993dcbd6a0c38
+      run: |
+        set -euo pipefail
+        name=knope-x86_64-unknown-linux-musl
+        curl --fail --silent --show-error --location --proto '=https' \
+          --output "$RUNNER_TEMP/$name.tgz" \
+          "https://github.com/knope-dev/knope/releases/download/knope/v$VERSION/$name.tgz"
+        echo "$SHA256  $RUNNER_TEMP/$name.tgz" | sha256sum --check
+        tar -xzf "$RUNNER_TEMP/$name.tgz" -C "$RUNNER_TEMP"
+        echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"

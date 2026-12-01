@@ -1,0 +1,25 @@
+[package]
+name = "naftx-desktop"
+description = "Native GPUI desktop client for NAFTX Code."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# This crate is a renderer. It must never depend on naftx-core, git2,
+# portable-pty, rusqlite or keyring (enforced by tests/boundaries.rs).
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+gpui-kit.workspace = true
+naftx-protocol = { workspace = true, features = ["client"] }
+
+[dev-dependencies]
+# Headless windows for the view tests.
+gpui-kit = { workspace = true, features = ["test-support"] }

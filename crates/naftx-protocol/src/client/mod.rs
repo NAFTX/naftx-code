@@ -1,0 +1,308 @@
+//! Blocking client for `naftxd`. Call it from a background thread.
+
+mod detach;
+mod local;
+mod stream;
+mod url;
+
+use std::time::Duration;
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use ureq::Body;
+use ureq::http::Response;
+
+use crate::{
+    AgentKind, ApiError, CreateThread, Device, Health, Message, PairRequest, PairResponse,
+    PairingCode, PostMessage, Session, SessionInput, SessionSize, Settings, StartSession, Thread,
+    ThreadDeletion, UpdateTelemetry,
+};
+
+pub use detach::spawn_detached;
+pub use local::{connect_local, ensure_daemon};
+pub use stream::EventStream;
+use url::BaseUrl;
+
+const TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+
+pub type Result<T> = std::result::Result<T, ClientError>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    #[error("invalid daemon URL `{0}`")]
+    InvalidUrl(String),
+    #[error("refusing to use plain HTTP with `{0}`; use https or a loopback tunnel")]
+    InsecureUrl(String),
+    #[error("invalid identifier")]
+    InvalidId,
+    #[error("could not reach the daemon: {0}")]
+    Transport(String),
+    #[error("{message}")]
+    Api {
+        status: u16,
+        code: String,
+        message: String,
+    },
+    #[error("unexpected response from the daemon: {0}")]
+    Protocol(String),
+    #[error("naftxd is unavailable: {0}")]
+    Unavailable(String),
+}
+
+fn transport(err: impl std::fmt::Display) -> ClientError {
+    ClientError::Transport(err.to_string())
+}
+
+#[derive(Clone)]
+pub struct Client {
+    base: BaseUrl,
+    token: String,
+    agent: ureq::Agent,
+}
+
+// Written by hand so that the token can never be logged.
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client")
+            .field("base", &self.base.as_str())
+            .finish_non_exhaustive()
+    }
+}
+
+fn agent(base: &BaseUrl) -> ureq::Agent {
+    let mut config = ureq::Agent::config_builder()
+        .timeout_global(Some(TIMEOUT))
+        .http_status_as_error(false)
+        .max_redirects(0);
+    if base.is_loopback() {
+        // An `HTTP_PROXY` variable must never see local traffic or its token.
+        config = config.proxy(None);
+    }
+    config.build().into()
+}
+
+/// Rejects identifiers that could change which endpoint a path addresses.
+fn segment(id: &str) -> Result<&str> {
+    let safe = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    safe.then_some(id).ok_or(ClientError::InvalidId)
+}
+
+fn check(mut response: Response<Body>) -> Result<Response<Body>> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let text = response.body_mut().read_to_string().unwrap_or_default();
+    let error = serde_json::from_str::<ApiError>(&text).unwrap_or_else(|_| ApiError {
+        code: "http".into(),
+        message: format!("HTTP {status}: {text}"),
+    });
+    Err(ClientError::Api {
+        status: status.as_u16(),
+        code: error.code,
+        message: error.message,
+    })
+}
+
+fn json<T: DeserializeOwned>(response: Response<Body>) -> Result<T> {
+    check(response)?
+        .body_mut()
+        .with_config()
+        .limit(MAX_RESPONSE_BYTES)
+        .read_json()
+        .map_err(|err| ClientError::Protocol(err.to_string()))
+}
+
+impl Client {
+    /// `token` is the daemon's local token or a paired device's session token.
+    /// Plain `http` is accepted for loopback hosts only.
+    pub fn new(base_url: &str, token: impl Into<String>) -> Result<Self> {
+        let base = BaseUrl::parse(base_url)?;
+        let agent = agent(&base);
+        Ok(Self {
+            base,
+            token: token.into(),
+            agent,
+        })
+    }
+
+    /// Exchanges a single-use pairing code for a device session.
+    pub fn pair(base_url: &str, code: &str, device_name: &str) -> Result<(Self, PairResponse)> {
+        let mut client = Self::new(base_url, String::new())?;
+        let request = PairRequest {
+            code: code.to_owned(),
+            device_name: device_name.to_owned(),
+        };
+        let response = client
+            .agent
+            .post(client.url("/api/pair/exchange"))
+            .send_json(&request)
+            .map_err(transport)?;
+        let paired: PairResponse = json(response)?;
+        client.token.clone_from(&paired.token);
+        Ok((client, paired))
+    }
+
+    pub fn base_url(&self) -> &str {
+        self.base.as_str()
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base.as_str())
+    }
+
+    fn bearer(&self) -> String {
+        format!("Bearer {}", self.token)
+    }
+
+    fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let request = self.agent.get(self.url(path));
+        let response = request.header("authorization", self.bearer()).call();
+        json(response.map_err(transport)?)
+    }
+
+    fn delete(&self, path: &str) -> Result<Response<Body>> {
+        let request = self.agent.delete(self.url(path));
+        let response = request.header("authorization", self.bearer()).call();
+        check(response.map_err(transport)?)
+    }
+
+    fn post(&self, path: &str, body: &impl Serialize) -> Result<Response<Body>> {
+        let request = self.agent.post(self.url(path));
+        let response = request
+            .header("authorization", self.bearer())
+            .send_json(body);
+        check(response.map_err(transport)?)
+    }
+
+    /// Unauthenticated: sends no token.
+    pub fn health(&self) -> Result<Health> {
+        let response = self.agent.get(self.url("/api/health")).call();
+        json(response.map_err(transport)?)
+    }
+
+    pub fn settings(&self) -> Result<Settings> {
+        self.get("/api/settings")
+    }
+
+    pub fn set_telemetry(&self, enabled: bool) -> Result<Settings> {
+        let request = self.agent.put(self.url("/api/settings/telemetry"));
+        let response = request
+            .header("authorization", self.bearer())
+            .send_json(UpdateTelemetry { enabled });
+        json(response.map_err(transport)?)
+    }
+
+    pub fn threads(&self) -> Result<Vec<Thread>> {
+        self.get("/api/threads")
+    }
+
+    pub fn create_thread(&self, title: &str, project_path: &str) -> Result<Thread> {
+        let body = CreateThread {
+            title: title.to_owned(),
+            project_path: project_path.to_owned(),
+        };
+        json(self.post("/api/threads", &body)?)
+    }
+
+    /// Permanently deletes a thread and its messages.
+    pub fn delete_thread(&self, thread_id: &str) -> Result<ThreadDeletion> {
+        json(self.delete(&format!("/api/threads/{}", segment(thread_id)?))?)
+    }
+
+    pub fn messages(&self, thread_id: &str) -> Result<Vec<Message>> {
+        self.get(&format!("/api/threads/{}/messages", segment(thread_id)?))
+    }
+
+    pub fn post_message(&self, thread_id: &str, body: &str) -> Result<Message> {
+        let path = format!("/api/threads/{}/messages", segment(thread_id)?);
+        let message = PostMessage {
+            body: body.to_owned(),
+        };
+        json(self.post(&path, &message)?)
+    }
+
+    pub fn delete_message(&self, thread_id: &str, message_id: &str) -> Result<()> {
+        let path = format!(
+            "/api/threads/{}/messages/{}",
+            segment(thread_id)?,
+            segment(message_id)?
+        );
+        self.delete(&path).map(drop)
+    }
+
+    pub fn sessions(&self) -> Result<Vec<Session>> {
+        self.get("/api/sessions")
+    }
+
+    pub fn start_session(
+        &self,
+        thread_id: &str,
+        agent: AgentKind,
+        rows: u16,
+        cols: u16,
+    ) -> Result<Session> {
+        let path = format!("/api/threads/{}/sessions", segment(thread_id)?);
+        json(self.post(&path, &StartSession { agent, rows, cols })?)
+    }
+
+    pub fn send_input(&self, session_id: &str, data: &str) -> Result<()> {
+        let path = format!("/api/sessions/{}/input", segment(session_id)?);
+        let input = SessionInput {
+            data: data.to_owned(),
+        };
+        self.post(&path, &input).map(drop)
+    }
+
+    pub fn resize_session(&self, session_id: &str, rows: u16, cols: u16) -> Result<()> {
+        let path = format!("/api/sessions/{}/resize", segment(session_id)?);
+        self.post(&path, &SessionSize { rows, cols }).map(drop)
+    }
+
+    pub fn kill_session(&self, session_id: &str) -> Result<()> {
+        self.delete(&format!("/api/sessions/{}", segment(session_id)?))
+            .map(drop)
+    }
+
+    pub fn start_pairing(&self) -> Result<PairingCode> {
+        json(self.post("/api/pair/start", &())?)
+    }
+
+    pub fn devices(&self) -> Result<Vec<Device>> {
+        self.get("/api/devices")
+    }
+
+    pub fn revoke_device(&self, device_id: &str) -> Result<()> {
+        self.delete(&format!("/api/devices/{}", segment(device_id)?))
+            .map(drop)
+    }
+
+    pub fn shutdown(&self) -> Result<()> {
+        self.post("/api/shutdown", &()).map(drop)
+    }
+
+    /// Opens the live event stream.
+    pub fn subscribe(&self) -> Result<EventStream> {
+        EventStream::connect(&self.base.websocket("/api/events"), &self.token)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_output_omits_the_token() {
+        let client = Client::new("http://127.0.0.1:1", "super-secret").unwrap();
+        assert!(!format!("{client:?}").contains("super-secret"));
+    }
+
+    #[test]
+    fn identifiers_cannot_rewrite_paths() {
+        for id in ["", "..", "a/b", "a?x=1", "a%2f"] {
+            assert!(segment(id).is_err(), "{id:?} was accepted");
+        }
+        assert!(segment("0b6f-11").is_ok());
+    }
+}

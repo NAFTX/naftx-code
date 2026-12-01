@@ -1,0 +1,62 @@
+# Security Policy
+
+## Reporting a vulnerability
+
+Please report vulnerabilities privately through GitHub: open the repository's
+**Security** tab and choose **Report a vulnerability**. Do not open a public
+issue or pull request for a security problem.
+
+Include the affected version or commit, your platform, steps to reproduce, and
+the impact you observed. Remove real tokens, keys and private code from reports.
+
+## Supported versions
+
+NAFTX Code is pre-release. Only the latest commit on `main` receives fixes.
+
+## Security invariants
+
+A change that breaks any of these is a security bug.
+
+| Invariant | Where it is enforced | Test coverage |
+| --- | --- | --- |
+| Diagnostics are off by default. Nothing is sent unless the user opted in, `DO_NOT_TRACK` is not `1`, and an endpoint was compiled in. | `naftx-core/src/telemetry.rs` | `naftx-core/tests/telemetry.rs` |
+| Diagnostic identifiers are random, local, and rotate daily. No other tool's files are read to build them. | `naftx-core/src/telemetry.rs` | same |
+| Deleting a thread, message or device runs a real `DELETE` and `VACUUM`. There are no soft-delete flags. | `naftx-core/src/db.rs` | byte-level tests in `db.rs` |
+| `naftxd` listens on `127.0.0.1` only. No option binds another address. | `naftx-protocol/src/server/mod.rs` | `naftx-protocol/tests/daemon.rs` |
+| Every API call and event stream needs a token. Pairing codes are single use and expire after five minutes. | `naftx-protocol/src/server/` | `auth.rs`, `tests/daemon.rs` |
+| Clients refuse plain HTTP to any non-loopback host. | `naftx-protocol/src/client/url.rs` | same file |
+| MCP secrets live in the OS keychain and are placed only in the child's environment. | `naftx-extensions/src/mcp/` | `pool.rs`, `config.rs` |
+| The desktop app does not link storage, git, PTY or keychain code. | crate dependencies | `naftx-desktop/tests/boundaries.rs` |
+| `unsafe` is confined to FFI scaffolding and one Windows handle-inheritance call. | crate lint settings | compiler |
+
+## Threat model
+
+**Trusted:** the user account running `naftxd`. Anything that can read the NAFTX
+home directory can control the daemon.
+
+**Paired devices** can read and delete threads and messages, create threads for
+directories on the host, start the built-in agents, and type into running
+sessions. **Treat pairing a device as granting it code execution on the host.**
+Paired devices cannot change settings, pair or revoke devices, stop the daemon,
+or launch arbitrary programs directly. Revoke a lost device with
+`naftx pair revoke <id>`.
+
+**Untrusted:** other hosts on the network, web pages in the user's browser, and
+the transport between a remote device and the host. Remote access is expected to
+go through a tunnel you control (Tailscale, Cloudflare Tunnel or SSH) that
+provides encryption. Connections from a tunnel arrive from loopback, so the
+daemon never treats a loopback address as proof of identity.
+
+## Known limitations
+
+- Hard deletion covers NAFTX's database. It cannot erase copies held by
+  filesystem snapshots, backups, SSD wear levelling, or an agent's own history.
+- Deleting a thread keeps its git worktree if it holds uncommitted work, and
+  always keeps its `naftx/<id>` branch.
+- On Windows, files in the NAFTX home rely on the permissions inherited from the
+  user's profile. If `NAFTX_HOME` points elsewhere, secure that directory.
+- The mobile web client keeps its session token in browser local storage.
+- The plaintext-secret check for `mcp.toml` is a heuristic over `env` entries.
+  It cannot detect secrets passed as command arguments. Use `--secret-env`.
+- Agent processes run with your user's permissions and environment. A worktree
+  isolates changes in git; it is not a sandbox.

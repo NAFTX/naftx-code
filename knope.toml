@@ -1,0 +1,81 @@
+# Release automation (https://knope.tech). See CONTRIBUTING.md.
+
+# Only change files in `.changeset/` cause releases; commit messages never do.
+[changes]
+ignore_conventional_commits = true
+
+# The whole workspace shares one version and is released as one package.
+[package]
+changelog = "CHANGELOG.md"
+assets = "dist/*"
+versioned_files = [
+    "Cargo.toml",
+    # Exists for changeset-bot, which names the package after it. Knope calls a
+    # single package `default`, so change files and this file use that name.
+    "package.json",
+    # Add an entry here for every new workspace crate.
+    { path = "Cargo.lock", dependency = "naftx-cli" },
+    { path = "Cargo.lock", dependency = "naftx-core" },
+    { path = "Cargo.lock", dependency = "naftx-desktop" },
+    { path = "Cargo.lock", dependency = "naftx-extensions" },
+    { path = "Cargo.lock", dependency = "naftx-ffi" },
+    { path = "Cargo.lock", dependency = "naftx-protocol" },
+]
+
+[[workflows]]
+name = "document-change"
+help_text = "Describe a change for the next release."
+
+[[workflows.steps]]
+type = "CreateChangeFile"
+
+# Run by .github/workflows/release-pr.yml.
+[[workflows]]
+name = "prepare-release"
+help_text = "Open or update the release pull request."
+
+[[workflows.steps]]
+type = "Command"
+# changeset-bot skips branches starting with `changeset-release`.
+command = "git switch --force-create changeset-release/main"
+
+[[workflows.steps]]
+type = "PrepareRelease"
+
+[[workflows.steps]]
+type = "Command"
+command = "git commit --message \"chore: prepare release $version\""
+variables = { "$version" = "Version" }
+
+[[workflows.steps]]
+type = "Command"
+command = "git push --force origin changeset-release/main"
+
+[[workflows.steps]]
+type = "CreatePullRequest"
+base = "main"
+
+[workflows.steps.title]
+template = "chore: prepare release $version"
+variables = { "$version" = "Version" }
+
+[workflows.steps.body]
+template = """
+Merging this pull request releases version $version.
+
+Checks on this pull request wait for approval: choose **Approve workflows to run**.
+
+$changelog"""
+variables = { "$version" = "Version", "$changelog" = "ChangelogEntry" }
+
+# Run by .github/workflows/release.yml once the release pull request is merged.
+[[workflows]]
+name = "release"
+help_text = "Publish a prepared release to GitHub."
+
+[[workflows.steps]]
+type = "Release"
+
+[github]
+owner = "NAFTX"
+repo = "naftx-code"

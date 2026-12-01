@@ -1,0 +1,72 @@
+[package]
+name = "naftx-protocol"
+description = "NAFTX Code wire protocol, daemon HTTP/WebSocket server, and client."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+# Not inherited: the workspace forbids `unsafe`, but one audited Windows call in
+# `client/detach.rs` needs it. It stays denied everywhere else.
+[lints.rust]
+unsafe_code = "deny"
+
+[features]
+# Message types are always available. Renderers enable only `client`, which keeps
+# git2, portable-pty, rusqlite and keyring out of their dependency graph.
+default = []
+client = ["dep:thiserror", "dep:tungstenite", "dep:ureq", "dep:windows-sys"]
+server = [
+    "dep:axum",
+    "dep:getrandom",
+    "dep:mime_guess",
+    "dep:naftx-core",
+    "dep:rust-embed",
+    "dep:sha2",
+    "dep:thiserror",
+    "dep:tokio",
+]
+
+[[bin]]
+name = "naftxd"
+path = "src/bin/naftxd.rs"
+required-features = ["server"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+# client and server
+thiserror = { workspace = true, optional = true }
+
+# client
+tungstenite = { workspace = true, optional = true }
+ureq = { workspace = true, optional = true }
+
+# server
+axum = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+mime_guess = { workspace = true, optional = true }
+naftx-core = { workspace = true, optional = true }
+rust-embed = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, optional = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+] }
+
+[dev-dependencies]
+git2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+ureq.workspace = true
+
+[[test]]
+name = "daemon"
+required-features = ["client", "server"]

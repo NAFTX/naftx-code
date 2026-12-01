@@ -1,0 +1,15 @@
+name: Verify workspace
+description: Lints and tests the whole workspace on the current runner.
+runs:
+  using: composite
+  steps:
+    - if: runner.os == 'Linux'
+      uses: ./.github/actions/linux-deps
+    # Installs the toolchain pinned in rust-toolchain.toml.
+    - shell: bash
+      run: rustup toolchain install
+    - uses: Swatinem/rust-cache@v2
+    - shell: bash
+      run: cargo clippy --workspace --all-targets --locked -- -D warnings
+    - shell: bash
+      run: cargo test --workspace --locked
