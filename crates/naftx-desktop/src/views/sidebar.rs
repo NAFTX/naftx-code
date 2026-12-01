@@ -31,7 +31,7 @@ pub fn pane(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement + use<> 
             .hover(|style| style.bg(theme::color(theme::BORDER)))
             .child(div().text_sm().truncate().child(thread.title.clone()))
             .child(super::label(thread.project_path.clone()).truncate())
-            .on_click(cx.listener(move |this, _, _, cx| this.select_thread(&id, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.select_thread(&id, window, cx)))
     });
 
     div()
@@ -56,7 +56,7 @@ pub fn pane(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement + use<> 
                 .label("New thread")
                 .primary()
                 .disabled(shell.state.connection != Connection::Online)
-                .on_click(cx.listener(|this, _, _, cx| this.new_thread(cx))),
+                .on_click(cx.listener(|this, _, window, cx| this.new_thread(window, cx))),
         )
         .child(super::label("Threads"))
         .child(

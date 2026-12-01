@@ -19,3 +19,7 @@ anyhow.workspace = true
 async-channel.workspace = true
 gpui-kit.workspace = true
 naftx-protocol = { workspace = true, features = ["client"] }
+
+[dev-dependencies]
+# Headless windows for the view tests.
+gpui-kit = { workspace = true, features = ["test-support"] }

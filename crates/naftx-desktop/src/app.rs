@@ -1,27 +1,44 @@
 //! The root view: owns the view model and sends every mutation to the daemon.
 
+use std::collections::HashMap;
+
 use async_channel::Receiver;
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::{
     AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
     Subscription, Window, div,
 };
+use naftx_protocol::Message;
 use naftx_protocol::client::{Client, ClientError};
 
 use crate::backend::Update;
-use crate::state::{Effect, ViewState};
+use crate::state::{Effect, ListChange, ShownMessages, ViewState};
 use crate::{theme, views};
+
+/// A message box. Each thread has its own, so that unsent text, the cursor and
+/// undo history stay with the thread they were typed in.
+struct Composer {
+    input: Entity<InputState>,
+    _on_enter: Subscription,
+}
 
 pub struct Shell {
     pub state: ViewState,
-    pub draft: Entity<InputState>,
+    /// Scroll position of the message list. It follows new messages unless the
+    /// reader has scrolled up.
+    pub scroller: Entity<MessageScrollerState>,
     /// The most recent failed action.
     pub notice: Option<String>,
     /// A message or privacy choice is on its way to the daemon.
     pub busy: bool,
     client: Option<Client>,
     requested_thread: Option<String>,
-    _subscriptions: Vec<Subscription>,
+    /// By thread id.
+    composers: HashMap<String, Composer>,
+    /// Shown, disabled, while no thread is selected.
+    idle_composer: Composer,
+    shown: ShownMessages,
 }
 
 impl Shell {
@@ -31,16 +48,12 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let draft = cx.new(|cx| InputState::new(window, cx).placeholder("Message this thread"));
-        let on_enter = cx.subscribe_in(&draft, window, |this, _, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.send_message(window, cx);
-            }
-        });
-        cx.spawn(async move |this, cx| {
+        let idle_composer = Self::composer(window, cx);
+        let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
+        cx.spawn_in(window, async move |this, cx| {
             while let Ok(update) = updates.recv().await {
                 if this
-                    .update(cx, |this, cx| this.receive(update, cx))
+                    .update_in(cx, |this, window, cx| this.receive(update, window, cx))
                     .is_err()
                 {
                     break;
@@ -50,16 +63,66 @@ impl Shell {
         .detach();
         Self {
             state: ViewState::default(),
-            draft,
+            scroller,
             notice: None,
             busy: false,
             client: None,
             requested_thread,
-            _subscriptions: vec![on_enter],
+            composers: HashMap::new(),
+            idle_composer,
+            shown: ShownMessages::default(),
         }
     }
 
-    fn receive(&mut self, update: Update, cx: &mut Context<Self>) {
+    fn composer(window: &mut Window, cx: &mut Context<Self>) -> Composer {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Message this thread"));
+        let on_enter = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.send_message(window, cx);
+            }
+        });
+        Composer {
+            input,
+            _on_enter: on_enter,
+        }
+    }
+
+    /// The selected thread's message box.
+    pub fn draft(&self) -> &Entity<InputState> {
+        let selected = self.state.selected.as_ref();
+        let composer = selected.and_then(|id| self.composers.get(id));
+        &composer.unwrap_or(&self.idle_composer).input
+    }
+
+    /// Brings the widgets in line with the view model. Call after changing it.
+    fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A deleted thread takes its unsent text with it.
+        let threads = &self.state.threads;
+        self.composers
+            .retain(|id, _| threads.iter().any(|thread| &thread.id == id));
+        if let Some(id) = self.state.selected.clone()
+            && !self.composers.contains_key(&id)
+        {
+            let composer = Self::composer(window, cx);
+            self.composers.insert(id, composer);
+        }
+
+        let selected = self.state.selected.as_deref();
+        let change = self.shown.update(selected, &self.state.messages);
+        self.scroller.update(cx, |scroller, cx| match change {
+            ListChange::None => {}
+            ListChange::Reset(rows) => scroller.reset(rows, cx),
+            ListChange::Append(rows) => {
+                scroller.append(rows, cx);
+            }
+            ListChange::Remove(index) => {
+                scroller.splice(index..index + 1, 0, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    fn receive(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
         let effect = match update {
             Update::Connected {
                 client,
@@ -80,20 +143,21 @@ impl Shell {
                 Effect::None
             }
         };
-        self.run(effect, cx);
-        cx.notify();
+        self.sync(window, cx);
+        self.run(effect, window, cx);
     }
 
-    fn run(&mut self, effect: Effect, cx: &mut Context<Self>) {
+    fn run(&mut self, effect: Effect, window: &mut Window, cx: &mut Context<Self>) {
         match effect {
             Effect::None => {}
-            Effect::LoadMessages => self.load_messages(cx),
+            Effect::LoadMessages => self.load_messages(window, cx),
             Effect::Resync => self.request(
+                window,
                 cx,
                 |client| client.threads(),
-                |this, threads, cx| {
+                |this, threads, window, cx| {
                     this.state.replace_threads(threads);
-                    this.load_messages(cx);
+                    this.load_messages(window, cx);
                 },
             ),
         }
@@ -102,51 +166,53 @@ impl Shell {
     /// Runs a blocking daemon call in the background and applies its result.
     fn request<T: Send + 'static>(
         &mut self,
+        window: &mut Window,
         cx: &mut Context<Self>,
         call: impl FnOnce(Client) -> Result<T, ClientError> + Send + 'static,
-        apply: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        apply: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
     ) {
         let Some(client) = self.client.clone() else {
             return;
         };
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = cx.background_spawn(async move { call(client) }).await;
             // The view may have closed while the call was in flight.
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 match result {
-                    Ok(value) => apply(this, value, cx),
+                    Ok(value) => apply(this, value, window, cx),
                     Err(err) => {
                         this.busy = false;
                         this.notice = Some(err.to_string());
                     }
                 }
-                cx.notify();
+                this.sync(window, cx);
             });
         })
         .detach();
     }
 
-    fn load_messages(&mut self, cx: &mut Context<Self>) {
+    fn load_messages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(thread_id) = self.state.selected.clone() else {
             return;
         };
         let id = thread_id.clone();
         self.request(
+            window,
             cx,
             move |client| client.messages(&id),
-            move |this, messages, _| this.state.messages_loaded(&thread_id, messages),
+            move |this, messages, _, _| this.state.messages_loaded(&thread_id, messages),
         );
     }
 
-    pub fn select_thread(&mut self, thread_id: &str, cx: &mut Context<Self>) {
+    pub fn select_thread(&mut self, thread_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let effect = self.state.select(thread_id);
-        self.run(effect, cx);
-        cx.notify();
+        self.sync(window, cx);
+        self.run(effect, window, cx);
     }
 
     /// Starts a thread in the selected thread's project, else the directory the
     /// app was launched from.
-    pub fn new_thread(&mut self, cx: &mut Context<Self>) {
+    pub fn new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let project = match self.state.selected_thread() {
             Some(thread) => thread.project_path.clone(),
             None => match std::env::current_dir() {
@@ -158,18 +224,20 @@ impl Shell {
             },
         };
         self.request(
+            window,
             cx,
             move |client| client.create_thread("", &project),
-            |this, thread, cx| {
+            |this, thread, window, cx| {
                 let id = thread.id.clone();
                 this.state.add_thread(thread);
-                this.select_thread(&id, cx);
+                this.select_thread(&id, window, cx);
             },
         );
     }
 
     pub fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let body = self.draft.read(cx).value().to_string();
+        let input = self.draft().clone();
+        let body = input.read(cx).value().to_string();
         let Some(thread_id) = self.state.selected.clone() else {
             return;
         };
@@ -179,47 +247,71 @@ impl Shell {
         self.busy = true;
         self.notice = None;
         // Cleared now, and restored below if the daemon rejects it.
-        self.draft
-            .update(cx, |draft, cx| draft.set_value("", window, cx));
+        input.update(cx, |draft, cx| draft.set_value("", window, cx));
         let Some(client) = self.client.clone() else {
             return;
         };
         cx.spawn_in(window, async move |this, cx| {
             let sent = body.clone();
+            let target = thread_id.clone();
             let result = cx
-                .background_spawn(async move { client.post_message(&thread_id, &sent) })
+                .background_spawn(async move { client.post_message(&target, &sent) })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match result {
-                    Ok(message) => this.state.add_message(message),
+                    Ok(message) => this.sent(&thread_id, message, window, cx),
                     Err(err) => {
                         this.notice = Some(err.to_string());
-                        this.draft.update(cx, |draft, cx| {
+                        // `input` belongs to the thread it was sent from, even
+                        // if another one is selected by now.
+                        input.update(cx, |draft, cx| {
                             if draft.value().is_empty() {
                                 draft.set_value(body, window, cx);
                             }
                         });
+                        cx.notify();
                     }
                 }
-                cx.notify();
             });
         })
         .detach();
         cx.notify();
     }
 
+    /// Shows a message this user just sent, wherever they had scrolled to.
+    fn sent(
+        &mut self,
+        thread_id: &str,
+        message: Message,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.add_message(message);
+        self.sync(window, cx);
+        if self.state.selected.as_deref() == Some(thread_id) {
+            self.scroller
+                .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
+        }
+    }
+
     /// Persists the diagnostics choice through the daemon immediately.
-    pub fn choose_diagnostics(&mut self, enabled: bool, cx: &mut Context<Self>) {
+    pub fn choose_diagnostics(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy {
             return;
         }
         self.busy = true;
         self.notice = None;
         self.request(
+            window,
             cx,
             move |client| client.set_telemetry(enabled),
-            |this, settings, _| {
+            |this, settings, _, _| {
                 this.busy = false;
                 this.state.settings = Some(settings);
             },
@@ -249,3 +341,7 @@ impl Render for Shell {
             .children(prompt)
     }
 }
+
+#[cfg(test)]
+#[path = "app_tests.rs"]
+mod tests;

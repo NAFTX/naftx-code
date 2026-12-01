@@ -20,6 +20,57 @@ pub enum Effect {
     Resync,
 }
 
+/// What the on-screen message list must do to match the view model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListChange {
+    None,
+    /// A different transcript: rebuild it and show its end.
+    Reset(usize),
+    /// New rows at the end; the reader's position decides whether to follow.
+    Append(usize),
+    /// One row disappeared.
+    Remove(usize),
+}
+
+/// The rows the message list currently shows, by thread and message id.
+#[derive(Debug, Default)]
+pub struct ShownMessages {
+    thread: Option<String>,
+    ids: Vec<String>,
+}
+
+impl ShownMessages {
+    /// Records the new rows and says how to get there from the old ones.
+    pub fn update(&mut self, thread: Option<&str>, messages: &[Message]) -> ListChange {
+        let ids: Vec<String> = messages.iter().map(|message| message.id.clone()).collect();
+        let same_thread = self.thread.as_deref() == thread;
+        let change = if same_thread && self.ids == ids {
+            ListChange::None
+        } else if !same_thread || self.ids.is_empty() {
+            ListChange::Reset(ids.len())
+        } else if ids.starts_with(&self.ids) {
+            ListChange::Append(ids.len() - self.ids.len())
+        } else if let Some(index) = removed_row(&self.ids, &ids) {
+            ListChange::Remove(index)
+        } else {
+            ListChange::Reset(ids.len())
+        };
+        self.thread = thread.map(str::to_owned);
+        self.ids = ids;
+        change
+    }
+}
+
+/// The index of the single row in `old` that `new` lacks, if that is the only
+/// difference.
+fn removed_row(old: &[String], new: &[String]) -> Option<usize> {
+    if old.len() != new.len() + 1 {
+        return None;
+    }
+    let index = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    (old[index + 1..] == new[index..]).then_some(index)
+}
+
 #[derive(Debug, Default)]
 pub struct ViewState {
     pub connection: Connection,
@@ -230,6 +281,23 @@ mod tests {
             message_id: "m".into(),
         });
         assert!(state.messages.is_empty());
+    }
+
+    #[test]
+    fn describes_how_the_message_list_changed() {
+        let rows =
+            |ids: &[&str]| -> Vec<Message> { ids.iter().map(|id| message(id, "t", 0)).collect() };
+        let mut shown = ShownMessages::default();
+        let mut update = |thread, ids: &[&str]| shown.update(Some(thread), &rows(ids));
+
+        assert_eq!(update("t", &["a", "b"]), ListChange::Reset(2));
+        assert_eq!(update("t", &["a", "b"]), ListChange::None);
+        assert_eq!(update("t", &["a", "b", "c", "d"]), ListChange::Append(2));
+        assert_eq!(update("t", &["a", "c", "d"]), ListChange::Remove(1));
+        assert_eq!(update("t", &["a", "c"]), ListChange::Remove(2));
+        assert_eq!(update("t", &["x", "c"]), ListChange::Reset(2));
+        // Another thread starts over even if its rows look like an extension.
+        assert_eq!(update("u", &["x", "c", "d"]), ListChange::Reset(3));
     }
 
     #[test]

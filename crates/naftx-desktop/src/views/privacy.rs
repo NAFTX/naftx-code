@@ -31,9 +31,9 @@ pub fn modal(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement + use<>
         .as_ref()
         .is_some_and(|settings| settings.do_not_track);
     let share = choice("share", "Share Anonymous Diagnostics", shell.busy)
-        .on_click(cx.listener(|this, _, _, cx| this.choose_diagnostics(true, cx)));
+        .on_click(cx.listener(|this, _, window, cx| this.choose_diagnostics(true, window, cx)));
     let keep = choice("keep-disabled", "Keep Disabled", shell.busy)
-        .on_click(cx.listener(|this, _, _, cx| this.choose_diagnostics(false, cx)));
+        .on_click(cx.listener(|this, _, window, cx| this.choose_diagnostics(false, window, cx)));
 
     div()
         .absolute()
