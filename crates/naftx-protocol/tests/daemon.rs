@@ -1,14 +1,18 @@
 //! End to end: a real daemon on a loopback socket, driven by the real client.
 
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use naftx_core::agent::fake::FakeAgent;
 use naftx_protocol::client::{Client, ClientError, connect_local};
 use naftx_protocol::discovery::DaemonFile;
 use naftx_protocol::server::Daemon;
-use naftx_protocol::{AgentKind, ClientMessage, Role, ServerEvent};
+use naftx_protocol::{
+    AgentChange, AgentKind, ChoiceKind, ClientMessage, Role, ServerEvent, SessionInterface,
+    TurnOutcome,
+};
 
 struct TestDaemon {
     home: tempfile::TempDir,
@@ -37,7 +41,9 @@ impl TestDaemon {
                 .build()
                 .unwrap();
             runtime.block_on(async {
-                let daemon = Daemon::bind(&path, 0).await.unwrap();
+                // Claude is replaced by a scripted agent.
+                let agent = Arc::new(FakeAgent::default());
+                let daemon = Daemon::bind_with(&path, 0, agent).await.unwrap();
                 assert!(daemon.local_addr().ip().is_loopback());
                 ready_tx.send(()).unwrap();
                 daemon.run(std::future::pending()).await.unwrap();
@@ -236,6 +242,82 @@ fn runs_an_agent_in_an_isolated_worktree() {
     // The agent left uncommitted work, so deletion keeps the worktree.
     let deletion = daemon.client.delete_thread(&thread.id).unwrap();
     assert!(deletion.worktree_retained.is_some());
+}
+
+#[test]
+fn a_paired_device_drives_an_agent_and_approves_its_actions() {
+    let daemon = TestDaemon::start();
+    let (device, _) = daemon.pair();
+    let thread = daemon.client.create_thread("", daemon.project()).unwrap();
+    let mut events = daemon.client.subscribe().unwrap();
+
+    let session = device
+        .start_session(&thread.id, AgentKind::Claude, 0, 0)
+        .unwrap();
+    assert_eq!(session.interface, SessionInterface::Agent);
+    assert_eq!(device.sessions().unwrap(), std::slice::from_ref(&session));
+    // It is not a terminal.
+    assert_eq!(status(device.send_input(&session.id, "y\n")), 404);
+
+    let sent = device.prompt(&session.id, "edit").unwrap();
+    assert_eq!(sent.role, Role::User);
+
+    let request = loop {
+        if let ServerEvent::Agent {
+            change: AgentChange::PermissionRequested { request },
+            ..
+        } = events.next_event().unwrap()
+        {
+            break request;
+        }
+    };
+    // A client that connects now still sees what is waiting.
+    let state = daemon.client.agent_state(&session.id).unwrap();
+    assert!(state.busy);
+    assert_eq!(state.permissions, std::slice::from_ref(&request));
+    assert_eq!(status(device.prompt(&session.id, "more")), 409);
+
+    let allow = request
+        .choices
+        .iter()
+        .find(|choice| choice.kind == ChoiceKind::AllowOnce)
+        .unwrap();
+    assert_eq!(
+        status(device.answer_permission(&session.id, &request.id, "other")),
+        400
+    );
+    device
+        .answer_permission(&session.id, &request.id, &allow.id)
+        .unwrap();
+
+    let mut seen = state.seq;
+    loop {
+        if let ServerEvent::Agent { seq, change, .. } = events.next_event().unwrap() {
+            if seq <= state.seq {
+                continue;
+            }
+            assert_eq!(seq, seen + 1, "changes are numbered without gaps");
+            seen = seq;
+            if let AgentChange::TurnEnded { outcome, .. } = change {
+                assert_eq!(outcome, TurnOutcome::Completed);
+                break;
+            }
+        }
+    }
+    let bodies: Vec<_> = device
+        .messages(&thread.id)
+        .unwrap()
+        .into_iter()
+        .map(|message| message.body)
+        .collect();
+    assert_eq!(bodies.last().unwrap(), "Done.");
+
+    device.cancel_turn(&session.id).unwrap();
+    device.kill_session(&session.id).unwrap();
+    assert!(device.sessions().unwrap().is_empty());
+    assert_eq!(status(device.agent_state(&session.id)), 404);
+    let deletion = device.delete_thread(&thread.id).unwrap();
+    assert!(!deletion.agent_history_retained);
 }
 
 #[test]

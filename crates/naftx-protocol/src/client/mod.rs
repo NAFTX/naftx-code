@@ -13,9 +13,9 @@ use ureq::Body;
 use ureq::http::Response;
 
 use crate::{
-    AgentKind, ApiError, CreateThread, Device, Health, Message, PairRequest, PairResponse,
-    PairingCode, PostMessage, Session, SessionInput, SessionSize, Settings, StartSession, Thread,
-    ThreadDeletion, UpdateTelemetry,
+    AgentKind, AgentPrompt, AgentState, ApiError, CreateThread, Device, Health, Message,
+    PairRequest, PairResponse, PairingCode, PermissionAnswer, PostMessage, Session, SessionInput,
+    SessionSize, Settings, StartSession, Thread, ThreadDeletion, UpdateTelemetry,
 };
 
 pub use detach::spawn_detached;
@@ -24,6 +24,8 @@ pub use stream::EventStream;
 use url::BaseUrl;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// Starting an agent, or erasing its history, waits on another program.
+const AGENT_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 
 pub type Result<T> = std::result::Result<T, ClientError>;
@@ -208,7 +210,15 @@ impl Client {
 
     /// Permanently deletes a thread and its messages.
     pub fn delete_thread(&self, thread_id: &str) -> Result<ThreadDeletion> {
-        json(self.delete(&format!("/api/threads/{}", segment(thread_id)?))?)
+        let path = format!("/api/threads/{}", segment(thread_id)?);
+        let request = self.agent.delete(self.url(&path));
+        let response = request
+            .config()
+            .timeout_global(Some(AGENT_TIMEOUT))
+            .build()
+            .header("authorization", self.bearer())
+            .call();
+        json(response.map_err(transport)?)
     }
 
     pub fn messages(&self, thread_id: &str) -> Result<Vec<Message>> {
@@ -244,7 +254,14 @@ impl Client {
         cols: u16,
     ) -> Result<Session> {
         let path = format!("/api/threads/{}/sessions", segment(thread_id)?);
-        json(self.post(&path, &StartSession { agent, rows, cols })?)
+        let request = self.agent.post(self.url(&path));
+        let response = request
+            .config()
+            .timeout_global(Some(AGENT_TIMEOUT))
+            .build()
+            .header("authorization", self.bearer())
+            .send_json(StartSession { agent, rows, cols });
+        json(response.map_err(transport)?)
     }
 
     pub fn send_input(&self, session_id: &str, data: &str) -> Result<()> {
@@ -263,6 +280,43 @@ impl Client {
     pub fn kill_session(&self, session_id: &str) -> Result<()> {
         self.delete(&format!("/api/sessions/{}", segment(session_id)?))
             .map(drop)
+    }
+
+    /// What an agent session is doing now.
+    pub fn agent_state(&self, session_id: &str) -> Result<AgentState> {
+        self.get(&format!("/api/sessions/{}/agent", segment(session_id)?))
+    }
+
+    /// Sends a prompt to an agent session, saving it as the user's message.
+    pub fn prompt(&self, session_id: &str, text: &str) -> Result<Message> {
+        let path = format!("/api/sessions/{}/prompt", segment(session_id)?);
+        let prompt = AgentPrompt {
+            text: text.to_owned(),
+        };
+        json(self.post(&path, &prompt)?)
+    }
+
+    pub fn answer_permission(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        choice_id: &str,
+    ) -> Result<()> {
+        let path = format!(
+            "/api/sessions/{}/permissions/{}",
+            segment(session_id)?,
+            segment(request_id)?
+        );
+        let answer = PermissionAnswer {
+            choice_id: choice_id.to_owned(),
+        };
+        self.post(&path, &answer).map(drop)
+    }
+
+    /// Abandons the agent's turn in progress; the session stays open.
+    pub fn cancel_turn(&self, session_id: &str) -> Result<()> {
+        let path = format!("/api/sessions/{}/cancel", segment(session_id)?);
+        self.post(&path, &()).map(drop)
     }
 
     pub fn start_pairing(&self) -> Result<PairingCode> {

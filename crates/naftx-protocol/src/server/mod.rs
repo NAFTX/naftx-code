@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use naftx_core::agent::{AgentBackend, ClaudeBackend};
 use naftx_core::daemon::Engine;
 use naftx_core::{CoreError, fsutil};
 use tokio::net::TcpListener;
@@ -58,13 +59,22 @@ pub struct Daemon {
 impl Daemon {
     /// `port` 0 picks a free port.
     pub async fn bind(home: &Path, port: u16) -> Result<Self, ServerError> {
+        Self::bind_with(home, port, Arc::new(ClaudeBackend)).await
+    }
+
+    /// Like [`Daemon::bind`], reaching agents through `backend`.
+    pub async fn bind_with(
+        home: &Path,
+        port: u16,
+        backend: Arc<dyn AgentBackend>,
+    ) -> Result<Self, ServerError> {
         // Bind first: a second daemon must fail before it touches any state.
         let requested = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
         let listener = TcpListener::bind(requested)
             .await
             .map_err(|source| ServerError::Bind { port, source })?;
         let address = listener.local_addr()?;
-        let engine = Arc::new(Engine::open(home)?);
+        let engine = Arc::new(Engine::open_with(home, backend)?);
 
         let token = auth::random_token()?;
         let file = DaemonFile {

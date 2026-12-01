@@ -1,11 +1,15 @@
 //! Maps domain records onto wire types.
 
+use naftx_core::agent::{self, AgentUpdate};
 use naftx_core::config::Config;
 use naftx_core::daemon::EngineEvent;
 use naftx_core::db::{DeviceRecord, MessageRecord, Role, ThreadRecord};
-use naftx_core::pty::{SessionEvent, SessionInfo};
+use naftx_core::pty::{SessionEvent, SessionInfo, SessionInterface};
 
-use crate::{Device, Message, ServerEvent, Session, Settings, Thread};
+use crate::{
+    AgentChange, AgentState, ChoiceKind, Device, Message, PermissionChoice, PermissionRequest,
+    ServerEvent, Session, Settings, Thread, ToolActivity, ToolStatus, TurnOutcome,
+};
 
 pub(super) fn thread(record: ThreadRecord) -> Thread {
     Thread {
@@ -45,6 +49,90 @@ pub(super) fn session(info: SessionInfo) -> Session {
         thread_id: info.thread_id,
         program: info.program,
         worktree_path: info.worktree_path,
+        interface: match info.interface {
+            SessionInterface::Terminal => crate::SessionInterface::Terminal,
+            SessionInterface::Agent => crate::SessionInterface::Agent,
+        },
+    }
+}
+
+fn tool(tool: agent::ToolActivity) -> ToolActivity {
+    ToolActivity {
+        id: tool.id,
+        title: tool.title,
+        status: match tool.status {
+            agent::ToolStatus::Pending => ToolStatus::Pending,
+            agent::ToolStatus::Running => ToolStatus::Running,
+            agent::ToolStatus::Completed => ToolStatus::Completed,
+            agent::ToolStatus::Failed => ToolStatus::Failed,
+        },
+    }
+}
+
+fn choice(choice: agent::PermissionChoice) -> PermissionChoice {
+    PermissionChoice {
+        id: choice.id,
+        name: choice.name,
+        kind: match choice.kind {
+            agent::ChoiceKind::AllowOnce => ChoiceKind::AllowOnce,
+            agent::ChoiceKind::AllowAlways => ChoiceKind::AllowAlways,
+            agent::ChoiceKind::RejectOnce => ChoiceKind::RejectOnce,
+            agent::ChoiceKind::RejectAlways => ChoiceKind::RejectAlways,
+        },
+    }
+}
+
+fn permission(prompt: agent::PermissionPrompt) -> PermissionRequest {
+    PermissionRequest {
+        id: prompt.id,
+        title: prompt.title,
+        detail: prompt.detail,
+        choices: prompt.choices.into_iter().map(choice).collect(),
+    }
+}
+
+pub(super) fn agent_state(state: agent::AgentState) -> AgentState {
+    AgentState {
+        session_id: state.session_id,
+        thread_id: state.thread_id,
+        seq: state.seq,
+        busy: state.busy,
+        text: state.text,
+        tools: state.tools.into_iter().map(tool).collect(),
+        permissions: state.permissions.into_iter().map(permission).collect(),
+    }
+}
+
+fn agent_update(update: AgentUpdate) -> ServerEvent {
+    let change = match update.change {
+        agent::AgentChange::TurnStarted => AgentChange::TurnStarted,
+        agent::AgentChange::Text(text) => AgentChange::Text { text },
+        agent::AgentChange::TextCommitted => AgentChange::TextCommitted,
+        agent::AgentChange::Tool(activity) => AgentChange::Tool {
+            tool: tool(activity),
+        },
+        agent::AgentChange::PermissionRequested(prompt) => AgentChange::PermissionRequested {
+            request: permission(prompt),
+        },
+        agent::AgentChange::PermissionResolved { request_id } => {
+            AgentChange::PermissionResolved { request_id }
+        }
+        agent::AgentChange::TurnEnded { outcome, detail } => AgentChange::TurnEnded {
+            outcome: match outcome {
+                agent::TurnOutcome::Completed => TurnOutcome::Completed,
+                agent::TurnOutcome::Cancelled => TurnOutcome::Cancelled,
+                agent::TurnOutcome::LimitReached => TurnOutcome::LimitReached,
+                agent::TurnOutcome::Refused => TurnOutcome::Refused,
+                agent::TurnOutcome::Failed => TurnOutcome::Failed,
+            },
+            detail,
+        },
+    };
+    ServerEvent::Agent {
+        session_id: update.session_id,
+        thread_id: update.thread_id,
+        seq: update.seq,
+        change,
     }
 }
 
@@ -75,6 +163,7 @@ pub(super) fn event(event: EngineEvent) -> Option<ServerEvent> {
             settings: settings(config),
         },
         EngineEvent::DeviceRevoked { .. } => return None,
+        EngineEvent::Agent(update) => agent_update(update),
         EngineEvent::Session(SessionEvent::Started(info)) => ServerEvent::SessionStarted {
             session: session(info),
         },

@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const DEFAULT_PORT: u16 = 4747;
 pub const SERVICE_NAME: &str = "naftxd";
 
@@ -49,6 +49,8 @@ pub struct ThreadDeletion {
     pub thread_id: String,
     /// A worktree left on disk, normally because it has uncommitted work.
     pub worktree_retained: Option<String>,
+    /// The agent could not be made to erase its own transcript of the thread.
+    pub agent_history_retained: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,13 +79,12 @@ pub struct PostMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AgentKind {
+    /// Driven over ACP; starts a [`SessionInterface::Agent`] session.
     Claude,
+    /// Runs in a terminal.
     Codex,
     /// An arbitrary program. Accepted only from clients on the daemon's machine.
-    Custom {
-        program: String,
-        args: Vec<String>,
-    },
+    Custom { program: String, args: Vec<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,12 +95,23 @@ pub struct StartSession {
     pub cols: u16,
 }
 
+/// How a session is driven.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionInterface {
+    /// Raw output and typed input, through [`SessionInput`].
+    Terminal,
+    /// Prompts, replies and approvals, described by [`AgentState`].
+    Agent,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
     pub thread_id: String,
     pub program: String,
     pub worktree_path: String,
+    pub interface: SessionInterface,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +123,18 @@ pub struct SessionInput {
 pub struct SessionSize {
     pub rows: u16,
     pub cols: u16,
+}
+
+/// Text sent to an agent. It is also saved as the user's message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPrompt {
+    pub text: String,
+}
+
+/// The chosen [`PermissionChoice`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionAnswer {
+    pub choice_id: String,
 }
 
 /// A single-use code, shown to the user as a QR code.
@@ -201,6 +225,13 @@ pub enum ServerEvent {
         thread_id: String,
         exit_code: Option<u32>,
     },
+    /// One numbered change to an agent session's [`AgentState`].
+    Agent {
+        session_id: String,
+        thread_id: String,
+        seq: u64,
+        change: AgentChange,
+    },
     /// The client fell behind and events were dropped; it should reload.
     Lagged {
         skipped: u64,
@@ -210,6 +241,10 @@ pub enum ServerEvent {
         error: ApiError,
     },
 }
+
+mod agent;
+
+pub use agent::*;
 
 #[cfg(test)]
 mod tests {

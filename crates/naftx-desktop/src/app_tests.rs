@@ -1,7 +1,10 @@
 //! The real view in a headless window, with no daemon behind it.
 
 use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
-use naftx_protocol::{Message, Role, ServerEvent, Settings, Thread};
+use naftx_protocol::{
+    AgentChange, ChoiceKind, Message, PermissionChoice, PermissionRequest, Role, ServerEvent,
+    Session, SessionInterface, Settings, Thread,
+};
 
 use super::Shell;
 
@@ -120,6 +123,111 @@ fn reading_history_is_not_interrupted_but_sending_jumps_down(cx: &mut TestAppCon
     let (at_end, above) = scroll(&shell, cx);
     assert!(at_end, "sending should show the sent message");
     assert!(above > 50);
+}
+
+fn event(shell: &Entity<Shell>, cx: &mut VisualTestContext, event: ServerEvent) {
+    shell.update_in(cx, |shell, window, cx| {
+        shell.state.apply(event);
+        shell.sync(window, cx);
+    });
+    cx.run_until_parked();
+}
+
+fn agent(shell: &Entity<Shell>, cx: &mut VisualTestContext, seq: u64, change: AgentChange) {
+    let change = ServerEvent::Agent {
+        session_id: "s".into(),
+        thread_id: "a".into(),
+        seq,
+        change,
+    };
+    event(shell, cx, change);
+}
+
+fn rows(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> usize {
+    shell.read_with(cx, |shell, cx| shell.scroller.read(cx).item_count())
+}
+
+#[gpui_kit::test]
+fn an_agent_turn_stays_in_view_below_the_messages(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx);
+    shell.update_in(cx, |shell, window, cx| {
+        shell
+            .state
+            .messages_loaded("a", (0..100).map(message).collect());
+        shell.sync(window, cx);
+    });
+    let session = Session {
+        id: "s".into(),
+        thread_id: "a".into(),
+        program: "claude".into(),
+        worktree_path: "/w".into(),
+        interface: SessionInterface::Agent,
+    };
+    event(&shell, cx, ServerEvent::SessionStarted { session });
+    assert_eq!(rows(&shell, cx), 100, "an idle agent adds no row");
+
+    agent(&shell, cx, 1, AgentChange::TurnStarted);
+    assert_eq!(rows(&shell, cx), 101);
+    let long = "line\n".repeat(60);
+    agent(&shell, cx, 2, AgentChange::Text { text: long });
+    assert!(
+        scroll(&shell, cx).0,
+        "the growing reply should stay in view"
+    );
+
+    // A message saved mid-turn goes above the turn's row.
+    receive(&shell, cx, 100);
+    assert_eq!(rows(&shell, cx), 102);
+
+    let request = PermissionRequest {
+        id: "r".into(),
+        title: "Write notes.txt".into(),
+        detail: "echo hi > notes.txt".into(),
+        choices: vec![PermissionChoice {
+            id: "yes".into(),
+            name: "Allow".into(),
+            kind: ChoiceKind::AllowOnce,
+        }],
+    };
+    agent(&shell, cx, 3, AgentChange::PermissionRequested { request });
+    assert!(scroll(&shell, cx).0);
+    shell.read_with(cx, |shell, _| assert!(shell.state.needs_approval("a")));
+
+    // Another thread shows neither the reply nor the request.
+    select(&shell, cx, "b");
+    assert_eq!(rows(&shell, cx), 0);
+    select(&shell, cx, "a");
+
+    event(
+        &shell,
+        cx,
+        ServerEvent::SessionExited {
+            session_id: "s".into(),
+            thread_id: "a".into(),
+            exit_code: None,
+        },
+    );
+    shell.read_with(cx, |shell, _| assert!(shell.state.live_turn().is_none()));
+    let shown = shell.read_with(cx, |shell, _| shell.state.messages.len());
+    assert_eq!(rows(&shell, cx), shown);
+}
+
+#[gpui_kit::test]
+fn text_is_kept_while_the_agent_is_replying(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx);
+    let session = Session {
+        id: "s".into(),
+        thread_id: "a".into(),
+        program: "claude".into(),
+        worktree_path: "/w".into(),
+        interface: SessionInterface::Agent,
+    };
+    event(&shell, cx, ServerEvent::SessionStarted { session });
+    agent(&shell, cx, 1, AgentChange::TurnStarted);
+
+    type_text(&shell, cx, "and another thing");
+    shell.update_in(cx, |shell, window, cx| shell.send_message(window, cx));
+    assert_eq!(typed(&shell, cx), "and another thing");
 }
 
 fn select(shell: &Entity<Shell>, cx: &mut VisualTestContext, id: &str) {

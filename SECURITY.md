@@ -26,6 +26,9 @@ A change that breaks any of these is a security bug.
 | Every API call and event stream needs a token. Pairing codes are single use and expire after five minutes. | `naftx-protocol/src/server/` | `auth.rs`, `tests/daemon.rs` |
 | Clients refuse plain HTTP to any non-loopback host. | `naftx-protocol/src/client/url.rs` | same file |
 | MCP secrets live in the OS keychain and are placed only in the child's environment. | `naftx-extensions/src/mcp/` | `pool.rs`, `config.rs` |
+| Claude is started in the mode that asks before acting, or not at all. NAFTX never approves an action by itself. | `naftx-core/src/agent/` | `agent/tests.rs` |
+| NAFTX offers no Claude sign-in and reads no Claude credentials. | `naftx-core/src/agent/process.rs` | none |
+| The bundled Claude adapter is a pinned version with a pinned checksum. | `scripts/fetch-claude-adapter.sh` | none |
 | The desktop app does not link storage, git, PTY or keychain code. | crate dependencies | `naftx-desktop/tests/boundaries.rs` |
 | `unsafe` is confined to FFI scaffolding and one Windows handle-inheritance call. | crate lint settings | compiler |
 
@@ -35,8 +38,9 @@ A change that breaks any of these is a security bug.
 home directory can control the daemon.
 
 **Paired devices** can read and delete threads and messages, create threads for
-directories on the host, start the built-in agents, and type into running
-sessions. **Treat pairing a device as granting it code execution on the host.**
+directories on the host, start the built-in agents, type into running terminal
+sessions, send prompts to Claude and approve its actions. **Treat pairing a
+device as granting it code execution on the host.**
 Paired devices cannot change settings, pair or revoke devices, stop the daemon,
 or launch arbitrary programs directly. Revoke a lost device with
 `naftx pair revoke <id>`.
@@ -51,6 +55,17 @@ daemon never treats a loopback address as proof of identity.
 
 - Hard deletion covers NAFTX's database. It cannot erase copies held by
   filesystem snapshots, backups, SSD wear levelling, or an agent's own history.
+- Deleting a thread also asks Claude to delete its transcripts of that thread,
+  and reports when it could not. Deleting a single message does not remove it
+  from Claude's transcript.
+- Asking before acting is Claude's behaviour, not a sandbox. Allow rules in your
+  Claude settings still apply without asking, as does any lasting permission you
+  grant from an approval.
+- Starting Claude in a project loads that project's Claude settings, and no trust
+  prompt is shown. Hooks committed to the repository can run commands. Start
+  Claude only in repositories you trust.
+- Prompts and the files Claude reads are sent to Anthropic by Claude itself,
+  under your own account. NAFTX sends nothing.
 - Deleting a thread keeps its git worktree if it holds uncommitted work, and
   always keeps its `naftx/<id>` branch.
 - On Windows, files in the NAFTX home rely on the permissions inherited from the

@@ -22,6 +22,10 @@ pub enum CoreError {
     Git(#[from] git2::Error),
     #[error("terminal error: {0}")]
     Pty(String),
+    #[error("{0}")]
+    Agent(String),
+    #[error("the agent is still working on the last message")]
+    Busy,
     #[error("{0} not found")]
     NotFound(&'static str),
     #[error("invalid input: {0}")]

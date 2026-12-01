@@ -1,9 +1,10 @@
 //! NAFTX Code domain engine.
 //!
 //! Everything stateful lives behind [`daemon::Engine`]: configuration, SQLite
-//! storage, git worktrees, agent PTY processes and opt-in diagnostics. Network
-//! serving is the job of `naftx-protocol`; renderers never link this crate.
+//! storage, git worktrees, agent processes (ACP and raw PTY) and opt-in
+//! diagnostics. Network serving is the job of `naftx-protocol`; renderers never link this crate.
 
+pub mod agent;
 pub mod config;
 pub mod daemon;
 pub mod db;

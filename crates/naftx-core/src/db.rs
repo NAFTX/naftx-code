@@ -30,6 +30,12 @@ CREATE TABLE IF NOT EXISTS messages (
     created_at_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS messages_by_thread ON messages(thread_id, created_at_ms);
+-- Conversations an agent keeps in its own storage, so they can be erased too.
+CREATE TABLE IF NOT EXISTS agent_sessions (
+    thread_id        TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    agent_session_id TEXT NOT NULL,
+    PRIMARY KEY (thread_id, agent_session_id)
+);
 CREATE TABLE IF NOT EXISTS devices (
     id            TEXT PRIMARY KEY,
     name          TEXT NOT NULL,
@@ -181,6 +187,26 @@ impl Db {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Remembers that a thread used an agent's session. Repeats are ignored.
+    pub fn add_agent_session(&self, thread_id: &str, agent_session_id: &str) -> Result<()> {
+        self.conn().execute(
+            "INSERT OR IGNORE INTO agent_sessions (thread_id, agent_session_id)
+             VALUES (?1, ?2)",
+            params![thread_id, agent_session_id],
+        )?;
+        Ok(())
+    }
+
+    /// The agent's names for a thread's conversations, oldest first.
+    pub fn agent_sessions(&self, thread_id: &str) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT agent_session_id FROM agent_sessions WHERE thread_id = ?1 ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map([thread_id], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Oldest first.

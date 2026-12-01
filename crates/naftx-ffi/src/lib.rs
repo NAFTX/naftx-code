@@ -9,8 +9,9 @@ mod records;
 
 pub use client::NaftxClient;
 pub use records::{
-    ChatMessage, DaemonHealth, FfiError, MessageRole, RunningSession, SupportedAgent,
-    ThreadRemoval, ThreadSummary,
+    AgentSnapshot, ApprovalChoice, ApprovalKind, ApprovalRequest, ChatMessage, DaemonHealth,
+    FfiError, MessageRole, RunningSession, SessionKind, SupportedAgent, ThreadRemoval,
+    ThreadSummary, ToolCallState, ToolCallSummary,
 };
 
 uniffi::setup_scaffolding!();

@@ -63,6 +63,8 @@ impl From<CoreError> for Failure {
             CoreError::DirtyWorktree(_) => (StatusCode::CONFLICT, "dirty_worktree"),
             CoreError::Git(_) => (StatusCode::UNPROCESSABLE_ENTITY, "git"),
             CoreError::Pty(_) => (StatusCode::UNPROCESSABLE_ENTITY, "terminal"),
+            CoreError::Agent(_) => (StatusCode::UNPROCESSABLE_ENTITY, "agent"),
+            CoreError::Busy => (StatusCode::CONFLICT, "busy"),
             _ => return Self::internal(err),
         };
         Self::new(status, code, err.to_string())

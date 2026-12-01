@@ -64,12 +64,22 @@ impl TerminalSize {
     }
 }
 
+/// How a session is driven.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionInterface {
+    /// A program in a pseudo terminal: raw output and typed input.
+    Terminal,
+    /// An agent spoken to over ACP: prompts, replies and approvals.
+    Agent,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {
     pub id: String,
     pub thread_id: String,
     pub program: String,
     pub worktree_path: String,
+    pub interface: SessionInterface,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +149,7 @@ impl SessionManager {
             thread_id: thread_id.to_owned(),
             program: command.program.clone(),
             worktree_path: cwd.display().to_string(),
+            interface: SessionInterface::Terminal,
         };
         let writer: Shared<Box<dyn Write + Send>> = Arc::new(Mutex::new(Some(writer)));
         let master: Shared<Box<dyn MasterPty + Send>> = Arc::new(Mutex::new(Some(pair.master)));

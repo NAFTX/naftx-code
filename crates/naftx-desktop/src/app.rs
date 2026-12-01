@@ -1,6 +1,6 @@
 //! The root view: owns the view model and sends every mutation to the daemon.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use async_channel::Receiver;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -9,8 +9,8 @@ use gpui_kit::{
     AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
     Subscription, Window, div,
 };
-use naftx_protocol::Message;
 use naftx_protocol::client::{Client, ClientError};
+use naftx_protocol::{AgentKind, Message, SessionInterface};
 
 use crate::backend::Update;
 use crate::state::{Effect, ListChange, ShownMessages, ViewState};
@@ -32,6 +32,12 @@ pub struct Shell {
     pub notice: Option<String>,
     /// A message or privacy choice is on its way to the daemon.
     pub busy: bool,
+    /// The thread whose agent is being started.
+    pub starting: Option<String>,
+    /// Approval requests with an answer on its way to the daemon.
+    pub answering: HashSet<String>,
+    /// Agent sessions being stopped.
+    pub stopping: HashSet<String>,
     client: Option<Client>,
     requested_thread: Option<String>,
     /// By thread id.
@@ -39,6 +45,10 @@ pub struct Shell {
     /// Shown, disabled, while no thread is selected.
     idle_composer: Composer,
     shown: ShownMessages,
+    /// How many message rows the list has.
+    shown_messages: usize,
+    /// Whether the list ends in a row for the agent's turn.
+    shown_live: bool,
 }
 
 impl Shell {
@@ -66,11 +76,16 @@ impl Shell {
             scroller,
             notice: None,
             busy: false,
+            starting: None,
+            answering: HashSet::new(),
+            stopping: HashSet::new(),
             client: None,
             requested_thread,
             composers: HashMap::new(),
             idle_composer,
             shown: ShownMessages::default(),
+            shown_messages: 0,
+            shown_live: false,
         }
     }
 
@@ -109,16 +124,34 @@ impl Shell {
 
         let selected = self.state.selected.as_deref();
         let change = self.shown.update(selected, &self.state.messages);
-        self.scroller.update(cx, |scroller, cx| match change {
-            ListChange::None => {}
-            ListChange::Reset(rows) => scroller.reset(rows, cx),
-            ListChange::Append(rows) => {
-                scroller.append(rows, cx);
+        let (had_live, live) = (self.shown_live, self.state.live_turn().is_some());
+        let before = self.shown_messages;
+        let after = self.state.messages.len();
+        self.scroller.update(cx, |scroller, cx| {
+            if let ListChange::Reset(rows) = change {
+                return scroller.reset(rows + usize::from(live), cx);
             }
-            ListChange::Remove(index) => {
-                scroller.splice(index..index + 1, 0, cx);
+            // The turn's row stays last, after the messages.
+            if had_live && !live {
+                scroller.splice(before..before + 1, 0, cx);
+            }
+            match change {
+                ListChange::None | ListChange::Reset(_) => {}
+                ListChange::Append(rows) => {
+                    scroller.splice(before..before, rows, cx);
+                }
+                ListChange::Remove(index) => {
+                    scroller.splice(index..index + 1, 0, cx);
+                }
+            }
+            if live && !had_live {
+                scroller.append(1, cx);
+            } else if live {
+                scroller.remeasure_items(after..after + 1, cx);
             }
         });
+        self.shown_messages = after;
+        self.shown_live = live;
         cx.notify();
     }
 
@@ -128,12 +161,15 @@ impl Shell {
                 client,
                 settings,
                 threads,
+                sessions,
             } => {
                 self.client = Some(client);
                 self.notice = None;
                 if let Some(id) = self.requested_thread.take() {
                     self.state.selected = Some(id);
                 }
+                self.state.replace_sessions(sessions);
+                self.load_agents(window, cx);
                 self.state.connected(settings, threads)
             }
             Update::Event(event) => self.state.apply(event),
@@ -151,13 +187,16 @@ impl Shell {
         match effect {
             Effect::None => {}
             Effect::LoadMessages => self.load_messages(window, cx),
+            Effect::LoadAgent(session_id) => self.load_agent(session_id, window, cx),
             Effect::Resync => self.request(
                 window,
                 cx,
-                |client| client.threads(),
-                |this, threads, window, cx| {
+                |client| Ok((client.threads()?, client.sessions()?)),
+                |this, (threads, sessions), window, cx| {
                     this.state.replace_threads(threads);
+                    this.state.replace_sessions(sessions);
                     this.load_messages(window, cx);
+                    this.load_agents(window, cx);
                 },
             ),
         }
@@ -204,6 +243,152 @@ impl Shell {
         );
     }
 
+    fn load_agent(&mut self, session_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.request(
+            window,
+            cx,
+            move |client| match client.agent_state(&session_id) {
+                Ok(state) => Ok(Some(state)),
+                // The session ended before the question arrived.
+                Err(ClientError::Api { status: 404, .. }) => Ok(None),
+                Err(err) => Err(err),
+            },
+            |this, state, _, _| {
+                if let Some(state) = state {
+                    this.state.agent_loaded(state);
+                }
+            },
+        );
+    }
+
+    fn load_agents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self
+            .state
+            .sessions
+            .iter()
+            .filter(|session| session.interface == SessionInterface::Agent)
+            .map(|session| session.id.clone())
+            .collect();
+        for id in ids {
+            self.load_agent(id, window, cx);
+        }
+    }
+
+    /// Starts Claude for the selected thread.
+    pub fn start_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(client), Some(thread_id)) = (self.client.clone(), self.state.selected.clone())
+        else {
+            return;
+        };
+        if self.starting.is_some() {
+            return;
+        }
+        self.starting = Some(thread_id.clone());
+        self.notice = None;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    client.start_session(&thread_id, AgentKind::Claude, 0, 0)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.starting = None;
+                match result {
+                    Ok(session) => {
+                        let id = session.id.clone();
+                        this.state.add_session(session);
+                        this.load_agent(id, window, cx);
+                    }
+                    Err(err) => this.notice = Some(err.to_string()),
+                }
+                this.sync(window, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Ends the selected thread's agent.
+    pub fn stop_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.state.selected_agent().map(|s| s.id.clone()) else {
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        // Stopping takes a few seconds; one request is enough.
+        if !self.stopping.insert(id.clone()) {
+            return;
+        }
+        self.notice = None;
+        cx.spawn_in(window, async move |this, cx| {
+            let target = id.clone();
+            let result = cx
+                .background_spawn(async move { client.kill_session(&target) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.stopping.remove(&id);
+                match result {
+                    Ok(()) => this.state.remove_session(&id),
+                    Err(err) => this.notice = Some(err.to_string()),
+                }
+                this.sync(window, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Abandons the reply in progress.
+    pub fn cancel_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.state.selected_agent().map(|s| s.id.clone()) else {
+            return;
+        };
+        self.notice = None;
+        self.request(
+            window,
+            cx,
+            move |client| client.cancel_turn(&id),
+            |_, (), _, _| {},
+        );
+    }
+
+    pub fn answer_permission(
+        &mut self,
+        request_id: &str,
+        choice_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.state.selected_agent().map(|s| s.id.clone()) else {
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        // One answer per request, however often the buttons are pressed.
+        if !self.answering.insert(request_id.to_owned()) {
+            return;
+        }
+        self.notice = None;
+        let (request, choice) = (request_id.to_owned(), choice_id.to_owned());
+        cx.spawn_in(window, async move |this, cx| {
+            let id = request.clone();
+            let result = cx
+                .background_spawn(async move { client.answer_permission(&session, &id, &choice) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.answering.remove(&request);
+                if let Err(err) = result {
+                    this.notice = Some(err.to_string());
+                }
+                this.sync(window, cx);
+            });
+        })
+        .detach();
+        self.sync(window, cx);
+    }
+
     pub fn select_thread(&mut self, thread_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let effect = self.state.select(thread_id);
         self.sync(window, cx);
@@ -244,6 +429,13 @@ impl Shell {
         if self.busy || self.client.is_none() || body.trim().is_empty() {
             return;
         }
+        // Nothing is sent while the agent is starting or replying, so the text
+        // stays put rather than being saved as a note by mistake.
+        let replying = self.state.live_turn().is_some_and(|turn| turn.busy);
+        if replying || self.starting.as_ref() == Some(&thread_id) {
+            return;
+        }
+        let agent = self.state.selected_agent().map(|s| s.id.clone());
         self.busy = true;
         self.notice = None;
         // Cleared now, and restored below if the daemon rejects it.
@@ -255,7 +447,12 @@ impl Shell {
             let sent = body.clone();
             let target = thread_id.clone();
             let result = cx
-                .background_spawn(async move { client.post_message(&target, &sent) })
+                .background_spawn(async move {
+                    match agent {
+                        Some(session) => client.prompt(&session, &sent),
+                        None => client.post_message(&target, &sent),
+                    }
+                })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
