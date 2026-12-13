@@ -18,6 +18,12 @@ fn fixture() -> Fixture {
     let project = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     init_repo(project.path());
+    Repository::open(project.path())
+        .unwrap()
+        .config()
+        .unwrap()
+        .set_bool("core.autocrlf", false)
+        .unwrap();
     set_identity(project.path());
     fs::write(project.path().join(".gitignore"), "*.log\n").unwrap();
     commit_all(project.path(), "ignore logs").unwrap();
@@ -176,27 +182,45 @@ fn huge_diffs_are_truncated() {
 #[test]
 fn restoring_a_checkpoint_rewinds_the_files_only() {
     let wt = fixture();
+    Repository::open(&wt.project)
+        .unwrap()
+        .config()
+        .unwrap()
+        .set_bool("core.autocrlf", true)
+        .unwrap();
+    fs::write(wt.path.join(".gitattributes"), "*.txt text eol=crlf\n").unwrap();
+    fs::write(wt.path.join("README.md"), b"hello\n").unwrap();
     fs::write(wt.path.join("kept-untracked.txt"), "mine\n").unwrap();
+    fs::write(wt.path.join("mixed.txt"), b"first\r\nsecond\n").unwrap();
     let start = snapshot(&wt.path, &checkpoint_ref("t1", 1, "start"), "s").unwrap();
+    let repo = Repository::open(&wt.path).unwrap();
+    let tree = repo
+        .find_commit(git2::Oid::from_str(&start.commit).unwrap())
+        .unwrap()
+        .tree()
+        .unwrap();
+    let blob = tree
+        .get_name("README.md")
+        .unwrap()
+        .to_object(&repo)
+        .unwrap();
+    assert_eq!(blob.as_blob().unwrap().content(), b"hello\n");
     let index_before = index_bytes(&wt.path);
     let head_before = head(&wt.path);
 
-    fs::write(wt.path.join("README.md"), "agent edit\n").unwrap();
+    fs::write(wt.path.join("README.md"), b"hello\r\n").unwrap();
     fs::remove_file(wt.path.join("kept-untracked.txt")).unwrap();
+    fs::write(wt.path.join("mixed.txt"), b"first\nsecond\n").unwrap();
     fs::create_dir(wt.path.join("src")).unwrap();
     fs::write(wt.path.join("src/new.rs"), "new\n").unwrap();
     fs::write(wt.path.join("build.log"), "ignored output\n").unwrap();
 
     restore(&wt.path, &start.commit).unwrap();
 
-    // Line endings follow the repository's `core.autocrlf`, as with checkout.
-    let read = |name: &str| {
-        fs::read_to_string(wt.path.join(name))
-            .unwrap()
-            .replace('\r', "")
-    };
-    assert_eq!(read("README.md"), "hello\n");
-    assert_eq!(read("kept-untracked.txt"), "mine\n");
+    let read = |name: &str| fs::read(wt.path.join(name)).unwrap();
+    assert_eq!(read("README.md"), b"hello\n");
+    assert_eq!(read("kept-untracked.txt"), b"mine\n");
+    assert_eq!(read("mixed.txt"), b"first\r\nsecond\n");
     assert!(!wt.path.join("src/new.rs").exists());
     // Ignored files are not the turn's to take back.
     assert!(wt.path.join("build.log").exists());

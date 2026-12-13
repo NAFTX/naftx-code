@@ -183,6 +183,7 @@ async fn turns(
     Ok(Json(records.into_iter().map(checkpoint).collect()))
 }
 
+/// Rewind to before turn N, removing history from that turn onward.
 async fn revert(
     _: Principal,
     State(state): App,

@@ -55,7 +55,8 @@ impl Client {
         self.get(&format!("{}{query}", Self::git_path(thread_id, &rest)?))
     }
 
-    /// Puts the worktree's files back as they were when `turn` started.
+    /// Rewinds to before turn `turn`. Drops that turn, later turns and their
+    /// messages, and closes the agent session. Returns HTTP 409 during a turn.
     pub fn revert_turn(&self, thread_id: &str, turn: u32) -> Result<GitStatus> {
         let path = Self::git_path(thread_id, &format!("turns/{turn}/revert"))?;
         json(self.post(&path, &())?)

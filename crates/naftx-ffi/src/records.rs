@@ -79,6 +79,7 @@ impl From<wire::Thread> for ThreadSummary {
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ThreadRemoval {
     pub thread_id: String,
+    /// Path retained by older daemons or when cleanup could not be scheduled.
     pub worktree_retained: Option<String>,
     /// The agent could not be made to erase its own transcript of the thread.
     pub agent_history_retained: bool,

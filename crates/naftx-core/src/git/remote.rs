@@ -17,6 +17,7 @@ use super::{GitError, Result};
 const REMOTE: &str = "origin";
 const PUSH_TIMEOUT: Duration = Duration::from_secs(300);
 const GH_TIMEOUT: Duration = Duration::from_secs(120);
+const GC_TIMEOUT: Duration = Duration::from_secs(30);
 /// Error output kept for the person to read.
 const MAX_MESSAGE_CHARS: usize = 4000;
 
@@ -120,6 +121,26 @@ fn run(program: &'static str, args: &[&str], cwd: &Path, timeout: Duration) -> R
         return Err(GitError::CommandFailed { program, message });
     }
     Ok(output)
+}
+
+/// Prunes only unreachable objects. Commits reachable through other refs or
+/// reflogs remain, and this invocation leaves reflog expiry to normal Git GC.
+pub(crate) fn prune_unreachable(project: &Path) -> Result<()> {
+    run(
+        "git",
+        &[
+            "-c",
+            "gc.reflogExpire=never",
+            "-c",
+            "gc.reflogExpireUnreachable=never",
+            "gc",
+            "--prune=now",
+            "--no-detach",
+        ],
+        project,
+        GC_TIMEOUT,
+    )?;
+    Ok(())
 }
 
 /// `git push -u origin <branch>` in the worktree.

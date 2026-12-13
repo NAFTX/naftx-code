@@ -105,13 +105,18 @@ fn a_turn_is_checkpointed_diffed_reverted_committed_and_pushed() {
         .start_session(&thread.id, AgentKind::Claude, 0, 0)
         .unwrap();
     let worktree = std::path::PathBuf::from(&session.worktree_path);
-    client.prompt(&session.id, "wait").unwrap();
+    let prompt = client.prompt(&session.id, "wait").unwrap();
     let started = checkpoint(&mut events, false);
     assert_eq!(
         (started.thread_id.as_str(), started.turn),
         (thread.id.as_str(), 1)
     );
     std::fs::write(worktree.join("agent.rs"), "fn agent() {}\n").unwrap();
+    let ClientError::Api { status, code, .. } = client.revert_turn(&thread.id, 1).unwrap_err()
+    else {
+        panic!("expected an API error");
+    };
+    assert_eq!((status, code.as_str()), (409, "busy"));
     client.cancel_turn(&session.id).unwrap();
     let ended = checkpoint(&mut events, true);
 
@@ -136,6 +141,25 @@ fn a_turn_is_checkpointed_diffed_reverted_committed_and_pushed() {
     let status = client.revert_turn(&thread.id, 1).unwrap();
     assert_eq!(status.changed_files, 0);
     assert!(!worktree.join("agent.rs").exists());
+    assert!(client.turns(&thread.id).unwrap().is_empty());
+    assert!(client.messages(&thread.id).unwrap().is_empty());
+    assert!(client.sessions().unwrap().is_empty());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "no MessageDeleted event for the prompt"
+        );
+        if let ServerEvent::MessageDeleted {
+            thread_id,
+            message_id,
+        } = events.next_event().unwrap()
+            && thread_id == thread.id
+            && message_id == prompt.id
+        {
+            break;
+        }
+    }
     let ClientError::Api { status, code, .. } = client.commit(&thread.id, "empty").unwrap_err()
     else {
         panic!("expected an API error");
@@ -178,7 +202,6 @@ fn a_turn_is_checkpointed_diffed_reverted_committed_and_pushed() {
         assert_eq!(status.upstream, Some(format!("origin/naftx/{}", thread.id)));
     }
 
-    client.kill_session(&session.id).unwrap();
     client.delete_thread(&thread.id).unwrap();
     let repo = git2::Repository::open(daemon.project.path()).unwrap();
     let left = repo
