@@ -30,6 +30,8 @@ enum Command {
     /// Inspect and sync Agent Skills.
     #[command(subcommand)]
     Skill(commands::skill::Command),
+    /// Inspect, grant, list, or revoke project trust for agents.
+    Trust(commands::trust::Args),
 }
 
 fn naftx_home() -> Result<PathBuf> {
@@ -43,6 +45,7 @@ fn main() -> Result<()> {
         (Some(Command::Pair(args)), _) => commands::pair::run(&naftx_home()?, args),
         (Some(Command::Mcp(command)), _) => commands::mcp::run(&naftx_home()?, command),
         (Some(Command::Skill(command)), _) => commands::skill::run(command),
+        (Some(Command::Trust(args)), _) => commands::trust::run(&naftx_home()?, args),
         (None, Some(path)) => commands::open::run(&naftx_home()?, &path),
         (None, None) => {
             Cli::command().print_help()?;
@@ -80,6 +83,12 @@ mod tests {
             &["naftx", "mcp", "list"],
             &["naftx", "mcp", "secret", "set", "github", "GITHUB_TOKEN"],
             &["naftx", "skill", "sync"],
+            &["naftx", "trust"],
+            &["naftx", "trust", "."],
+            &["naftx", "trust", "--yes"],
+            &["naftx", "trust", ".", "--yes"],
+            &["naftx", "trust", "list"],
+            &["naftx", "trust", "revoke", "."],
         ] {
             assert!(parse(args).command.is_some(), "{args:?}");
         }
