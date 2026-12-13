@@ -6,7 +6,7 @@ pub mod inspector;
 pub mod privacy;
 pub mod sidebar;
 
-use gpui_kit::{Div, ParentElement as _, SharedString, Styled as _, div};
+use gpui::{Div, ParentElement as _, SharedString, Styled as _, div};
 
 use crate::theme;
 

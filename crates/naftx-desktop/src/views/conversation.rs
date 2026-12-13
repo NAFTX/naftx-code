@@ -1,18 +1,14 @@
 //! Center pane: the selected thread's messages, its agent and the composer.
 
-use gpui_kit::component::Disableable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::Input;
-use gpui_kit::component::message_scroller::MessageScroller;
-use gpui_kit::{
-    AnyElement, Context, IntoElement, ParentElement as _, StyleRefinement, Styled as _, div,
-};
+use gpui::{AnyElement, Context, IntoElement, ParentElement as _, Styled as _, div};
 use naftx_protocol::{Message, Role};
 
 use super::agent;
 use crate::app::Shell;
 use crate::state::Connection;
 use crate::theme;
+use crate::ui::button::Button;
+use crate::ui::text_input::TextInput;
 
 fn bubble(message: &Message) -> AnyElement {
     let (author, outline) = match message.role {
@@ -38,16 +34,16 @@ fn bubble(message: &Message) -> AnyElement {
 /// The messages, in a virtual list that stays at the newest one.
 fn transcript(shell: &Shell, cx: &mut Context<Shell>) -> AnyElement {
     let view = cx.entity();
-    MessageScroller::new("messages", shell.scroller.clone(), move |index, _, cx| {
-        match view.read(cx).state.messages.get(index) {
-            Some(message) => bubble(message),
-            // The row after the messages is the agent's turn in progress.
-            None => agent::turn(&view, cx),
-        }
-    })
-    .with_list_style(StyleRefinement::default().py_3())
-    .with_row_style(StyleRefinement::default().px_4().pb_2())
-    .into_any_element()
+    shell
+        .scroller
+        .render(
+            move |index, _, cx| match view.read(cx).state.messages.get(index) {
+                Some(message) => bubble(message),
+                // The row after the messages is the agent's turn in progress.
+                None => agent::turn(&view, cx),
+            },
+        )
+        .into_any_element()
 }
 
 pub fn pane(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement + use<> {
@@ -116,12 +112,12 @@ pub fn pane(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement + use<> 
                         .child(
                             div()
                                 .flex_1()
-                                .child(Input::new(shell.draft()).disabled(!ready)),
+                                .child(TextInput::new(shell.draft()).disabled(!ready)),
                         )
                         .child(if replying {
                             Button::new("cancel-reply")
                                 .label("Stop reply")
-                                .outline()
+                                .ghost()
                                 .disabled(!ready)
                                 .on_click(
                                     cx.listener(|this, _, window, cx| {

@@ -1,12 +1,11 @@
 //! Right pane: daemon, project and privacy details.
 
-use gpui_kit::component::Disableable as _;
-use gpui_kit::component::button::Button;
-use gpui_kit::{Context, Div, IntoElement, ParentElement as _, Styled as _, div, px};
+use gpui::{Context, Div, IntoElement, ParentElement as _, Styled as _, div, px};
 
 use crate::app::Shell;
 use crate::state::Connection;
 use crate::theme;
+use crate::ui::button::Button;
 
 fn section(title: &'static str) -> Div {
     div().flex().flex_col().gap_1().child(super::label(title))
@@ -41,7 +40,7 @@ pub fn pane(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement + use<> 
                 .child(
                     Button::new("toggle-diagnostics")
                         .label(if enabled { "Turn off" } else { "Turn on" })
-                        .outline()
+                        .ghost()
                         .disabled(shell.busy || shell.state.connection != Connection::Online)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.choose_diagnostics(!enabled, window, cx)

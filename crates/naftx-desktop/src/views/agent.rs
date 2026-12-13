@@ -1,8 +1,6 @@
 //! The agent's controls: starting it, its turn in progress, and approvals.
 
-use gpui_kit::component::Disableable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::{
+use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
 };
@@ -10,6 +8,7 @@ use naftx_protocol::{ChoiceKind, PermissionRequest, ToolStatus};
 
 use crate::app::Shell;
 use crate::theme;
+use crate::ui::button::Button;
 
 /// The header button that starts or ends the selected thread's agent.
 pub fn control(shell: &Shell, ready: bool, cx: &mut Context<Shell>) -> Option<Button> {
@@ -22,7 +21,7 @@ pub fn control(shell: &Shell, ready: bool, cx: &mut Context<Shell>) -> Option<Bu
             } else {
                 "Stop Claude"
             })
-            .outline()
+            .ghost()
             .disabled(!ready || stopping)
             .on_click(cx.listener(|this, _, window, cx| this.stop_agent(window, cx)))
     } else {
@@ -54,7 +53,7 @@ fn approval(view: &Entity<Shell>, request: &PermissionRequest, answering: bool) 
         // Only allowing this one action is highlighted, never a lasting grant.
         match choice.kind {
             ChoiceKind::AllowOnce => button.primary(),
-            _ => button.outline(),
+            _ => button.ghost(),
         }
     });
     let detail = (!request.detail.is_empty()).then(|| {

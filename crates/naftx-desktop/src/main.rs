@@ -7,10 +7,11 @@ mod app;
 mod backend;
 mod state;
 mod theme;
+mod ui;
 mod views;
 
 use anyhow::{Context as _, Result, bail};
-use gpui_kit::{AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui::{AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use naftx_protocol::discovery;
 
 const USAGE: &str = "usage: naftx-desktop [--thread <id>]";
@@ -31,47 +32,45 @@ fn main() -> Result<()> {
     // Connects to naftxd, starting it if necessary, without blocking the UI.
     let (updates, daemon) = backend::spawn(home);
 
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            theme::apply(cx);
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
-            })
-            .detach();
-            cx.on_app_quit(move |_| {
-                // Done here, not in the returned future, which has a deadline.
-                daemon.close();
-                async {}
-            })
-            .detach();
-
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(1200.), px(760.)),
-                    cx,
-                ))),
-                window_min_size: Some(size(px(820.), px(480.))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("NAFTX Code".into()),
-                    ..TitlebarOptions::default()
-                }),
-                ..WindowOptions::default()
-            };
-            let opened = gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| app::Shell::new(updates, initial_thread, window, cx))
-            });
-            match opened {
-                Ok(_) => cx.activate(true),
-                Err(err) => {
-                    eprintln!("naftx-desktop: could not open a window: {err:#}");
-                    cx.quit();
-                }
+    gpui_platform::application().run(move |cx| {
+        ui::init(cx);
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
             }
+        })
+        .detach();
+        cx.on_app_quit(move |_| {
+            // Done here, not in the returned future, which has a deadline.
+            daemon.close();
+            async {}
+        })
+        .detach();
+
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(1200.), px(760.)),
+                cx,
+            ))),
+            window_min_size: Some(size(px(820.), px(480.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("NAFTX Code".into()),
+                ..TitlebarOptions::default()
+            }),
+            ..WindowOptions::default()
+        };
+        let opening = cx.open_window(options, |window, cx| {
+            cx.new(|cx| app::Shell::new(updates, initial_thread, window, cx))
         });
+        cx.spawn(async move |cx| match opening.await {
+            Ok(_) => cx.update(|cx| cx.activate(true)),
+            Err(err) => {
+                eprintln!("naftx-desktop: could not open a window: {err:#}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+    });
     Ok(())
 }

@@ -1,14 +1,13 @@
 //! First-boot privacy choice. Both answers are given the same visual weight and
 //! there is no preselected default, close button or click-away dismissal.
 
-use gpui_kit::component::Disableable as _;
-use gpui_kit::component::button::Button;
-use gpui_kit::{
+use gpui::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, div, px,
 };
 
 use crate::app::Shell;
 use crate::theme;
+use crate::ui::button::Button;
 
 /// Must describe exactly what `naftx-core`'s telemetry report contains.
 const EXPLANATION: &str = "If you share diagnostics, NAFTX Code may report that it started, \
@@ -19,8 +18,8 @@ changes every day. Never your code, prompts, file paths or credentials.";
 fn choice(id: &'static str, text: &'static str, busy: bool) -> Button {
     Button::new(id)
         .label(text)
-        .outline()
-        .flex_1()
+        .ghost()
+        .full_width()
         .disabled(busy)
 }
 
@@ -67,6 +66,12 @@ pub fn modal(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement + use<>
                         .text_color(theme::color(theme::ACCENT_HOVER))
                         .child(notice.clone())
                 }))
-                .child(div().flex().gap_3().child(share).child(keep)),
+                .child(
+                    div()
+                        .flex()
+                        .gap_3()
+                        .child(div().flex_1().child(share))
+                        .child(div().flex_1().child(keep)),
+                ),
         )
 }
