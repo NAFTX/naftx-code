@@ -340,6 +340,11 @@ pub(super) async fn serve(
             return;
         }
     };
+    if agent == AgentKind::Codex {
+        super::codex::serve(input, output, cwd, resume, shared, commands, opened).await;
+        process.shutdown().await;
+        return;
+    }
     let mut opened = Some(opened);
     let updates = shared.clone();
     let approvals = shared.clone();
@@ -485,6 +490,15 @@ pub(super) async fn delete_history(
         output,
         process,
     } = backend.connect(agent, cwd)?;
+    if agent == AgentKind::Codex {
+        let result = tokio::time::timeout(
+            HISTORY_TIMEOUT,
+            super::codex::delete(input, output, sessions),
+        )
+        .await;
+        process.shutdown().await;
+        return result.map_err(|_| CoreError::Agent("Codex did not respond".into()))?;
+    }
     let deletion = Client.v1().connect_with(
         ByteStreams::new(input.compat_write(), output.compat()),
         async |connection: ConnectionTo<Agent>| {
