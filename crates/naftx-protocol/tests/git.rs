@@ -136,6 +136,8 @@ fn a_turn_is_checkpointed_diffed_reverted_committed_and_pushed() {
     let status = client.revert_turn(&thread.id, 1).unwrap();
     assert_eq!(status.changed_files, 0);
     assert!(!worktree.join("agent.rs").exists());
+    assert!(client.turns(&thread.id).unwrap().is_empty());
+    assert!(client.messages(&thread.id).unwrap().is_empty());
     let ClientError::Api { status, code, .. } = client.commit(&thread.id, "empty").unwrap_err()
     else {
         panic!("expected an API error");
@@ -178,7 +180,6 @@ fn a_turn_is_checkpointed_diffed_reverted_committed_and_pushed() {
         assert_eq!(status.upstream, Some(format!("origin/naftx/{}", thread.id)));
     }
 
-    client.kill_session(&session.id).unwrap();
     client.delete_thread(&thread.id).unwrap();
     let repo = git2::Repository::open(daemon.project.path()).unwrap();
     let left = repo

@@ -112,6 +112,16 @@ pub fn snapshot(worktree: &Path, ref_name: &str, message: &str) -> Result<Checkp
 /// Deletes every checkpoint ref of a thread. Their objects become unreachable
 /// and are removed by the next `git gc`.
 pub fn delete_thread_refs(project: &Path, thread_id: &str) -> Result<usize> {
+    delete_refs(project, thread_id, 0)
+}
+
+/// Deletes the start and end refs from the selected turn onward.
+pub(crate) fn delete_turn_refs(worktree: &Path, thread_id: &str, first_turn: u32) -> Result<()> {
+    delete_refs(worktree, thread_id, first_turn)?;
+    Ok(())
+}
+
+fn delete_refs(project: &Path, thread_id: &str, first_turn: u32) -> Result<usize> {
     let safe = !thread_id.is_empty()
         && thread_id
             .bytes()
@@ -120,14 +130,21 @@ pub fn delete_thread_refs(project: &Path, thread_id: &str) -> Result<usize> {
         return Ok(0);
     }
     let repo = Repository::discover(project)?;
-    let names: Vec<String> = repo
-        .references_glob(&format!("{REF_PREFIX}/{thread_id}/*"))?
-        .filter_map(|reference| reference.ok()?.name().ok().map(str::to_owned))
-        .collect();
-    for name in &names {
-        repo.find_reference(name)?.delete()?;
+    let prefix = format!("{REF_PREFIX}/{thread_id}/");
+    let mut deleted = 0;
+    for reference in repo.references_glob(&format!("{prefix}*"))? {
+        let mut reference = reference?;
+        let turn = reference
+            .name()?
+            .strip_prefix(&prefix)
+            .and_then(|suffix| suffix.split_once('/'))
+            .and_then(|(turn, _)| turn.parse::<u32>().ok());
+        if first_turn == 0 || turn.is_some_and(|turn| turn >= first_turn) {
+            reference.delete()?;
+            deleted += 1;
+        }
     }
-    Ok(names.len())
+    Ok(deleted)
 }
 
 /// Puts the worktree's files back as they were in checkpoint `commit`: changed

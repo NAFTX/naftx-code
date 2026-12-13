@@ -43,6 +43,28 @@ fn turn_from_row(row: &Row<'_>) -> rusqlite::Result<TurnRecord> {
 }
 
 impl Db {
+    /// Hard-deletes the turn, subsequent turns and messages from its start.
+    pub(crate) fn rewind_turn(&self, turn: &TurnRecord) -> Result<Vec<String>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let removed = {
+            let mut messages = tx.prepare(
+                "DELETE FROM messages WHERE thread_id = ?1 AND created_at_ms >= ?2 RETURNING id",
+            )?;
+            let rows = messages.query_map(params![turn.thread_id, turn.started_at_ms], |row| {
+                row.get(0)
+            })?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        tx.execute(
+            "DELETE FROM turns WHERE thread_id = ?1 AND turn >= ?2",
+            params![turn.thread_id, turn.turn],
+        )?;
+        tx.commit()?;
+        conn.execute_batch("VACUUM")?;
+        Ok(removed)
+    }
+
     /// The number the thread's next turn gets.
     pub fn next_turn(&self, thread_id: &str) -> Result<u32> {
         let last: Option<u32> = self.conn().query_row(

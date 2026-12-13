@@ -288,7 +288,8 @@ impl NaftxClient {
         Ok(self.inner.diff(&thread_id, &target, files_only)?.into())
     }
 
-    /// Puts the worktree's files back as they were when `turn` started.
+    /// Rewinds to before turn `turn`, deleting that turn and newer history
+    /// and closing the agent session. Fails if the agent is busy.
     pub fn revert_turn(&self, thread_id: String, turn: u32) -> Result<GitBranchStatus> {
         Ok(self.inner.revert_turn(&thread_id, turn)?.into())
     }

@@ -2,7 +2,7 @@
 //! turns, diffs, rewinding a turn, committing, pushing and pull requests.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use git2::{Oid, Repository};
 use tokio::sync::broadcast;
@@ -56,13 +56,13 @@ impl TurnCheckpoints {
 
     /// Called as a turn is accepted, before the agent sees the prompt.
     /// A failure is logged: it must not stop the person from prompting.
-    pub(super) fn begin(&self, thread_id: &str) {
-        if let Err(err) = self.try_begin(thread_id) {
+    pub(super) fn begin(&self, thread_id: &str, started_at_ms: i64) {
+        if let Err(err) = self.try_begin(thread_id, started_at_ms) {
             eprintln!("naftxd: no checkpoint at the start of a turn: {err}");
         }
     }
 
-    fn try_begin(&self, thread_id: &str) -> Result<()> {
+    fn try_begin(&self, thread_id: &str, started_at_ms: i64) -> Result<()> {
         let Some(worktree) = self.worktree(thread_id) else {
             return Ok(());
         };
@@ -74,7 +74,7 @@ impl TurnCheckpoints {
             turn,
             start_commit: checkpoint.commit,
             end_commit: None,
-            started_at_ms: now_ms(),
+            started_at_ms,
             ended_at_ms: None,
         };
         self.db.insert_turn(&record)?;
@@ -251,22 +251,45 @@ impl Engine {
 
     fn require_idle(&self, thread_id: &str) -> Result<()> {
         for session in self.agents.list() {
-            if session.thread_id == thread_id && self.agents.state(&session.id)?.busy {
-                return Err(CoreError::Busy);
+            if session.thread_id == thread_id {
+                match self.agents.state(&session.id) {
+                    Ok(state) if state.busy => return Err(CoreError::Busy),
+                    Ok(_) | Err(CoreError::NotFound("session")) => {}
+                    Err(err) => return Err(err),
+                }
             }
         }
         Ok(())
     }
 
-    /// Puts the worktree's files back as they were when `turn` started. Refused
+    /// Rewinds to before turn `turn` and drops its subsequent history. Refused
     /// while the thread's agent is working.
     pub fn revert_turn(&self, thread_id: &str, turn: u32) -> Result<BranchStatus> {
+        let lock = self.thread_lock(thread_id);
+        let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         let (thread_id, worktree) = self.existing_worktree(thread_id)?;
         self.require_idle(&thread_id)?;
         let record = self.db.turn(&thread_id, turn)?;
+        self.agents.stop_thread(&thread_id);
+        if self
+            .agents
+            .list()
+            .iter()
+            .any(|session| session.thread_id == thread_id)
+        {
+            return Err(CoreError::Busy);
+        }
         git::restore(&worktree, &record.start_commit)?;
+        let status = git::status(&worktree)?;
+        git::checkpoint::delete_turn_refs(&worktree, &thread_id, turn)?;
+        for id in self.db.rewind_turn(&record)? {
+            self.emit(EngineEvent::MessageDeleted {
+                thread_id: thread_id.clone(),
+                id,
+            });
+        }
         self.git_changed(&thread_id);
-        Ok(git::status(&worktree)?)
+        Ok(status)
     }
 
     /// Stages everything in the worktree and commits it.
@@ -428,14 +451,79 @@ mod tests {
                 .git_diff(&thread, &DiffTarget::Commit("HEAD~1".into()), true)
                 .is_err()
         );
+    }
 
-        engine.stop_session(&session.id).unwrap();
-        engine.delete_thread(&thread).unwrap();
-        let repo = Repository::open(project.path()).unwrap();
-        let left = repo
-            .references_glob(&format!("refs/naftx/checkpoints/{thread}/*"))
+    #[test]
+    fn rewinding_drops_turns_messages_and_the_agent_session() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        init_repo(project.path());
+        let fake = Arc::new(FakeAgent::default());
+        let engine = Engine::open_with(home.path(), fake.clone()).unwrap();
+        engine.trust_project(project.path()).unwrap();
+        let mut events = engine.subscribe();
+        let thread = engine.create_thread("t", project.path()).unwrap().id;
+        let session = engine.start_agent(&thread).unwrap();
+        let worktree = PathBuf::from(&session.worktree_path);
+
+        engine.prompt_agent(&session.id, "keep this turn").unwrap();
+        let first = checkpoint(&mut events, true);
+        let kept = engine.messages(&thread).unwrap();
+        // The cutoff includes all messages with the same millisecond timestamp.
+        while now_ms() <= kept.last().unwrap().created_at_ms {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::fs::write(worktree.join("edit.txt"), "before turn two").unwrap();
+        let prompt = engine.prompt_agent(&session.id, "drop this turn").unwrap();
+        let second = checkpoint(&mut events, true);
+        assert_eq!(second.started_at_ms, prompt.created_at_ms);
+        std::fs::write(worktree.join("edit.txt"), "before turn three").unwrap();
+        engine
+            .prompt_agent(&session.id, "drop this turn too")
+            .unwrap();
+        let third = checkpoint(&mut events, true);
+        std::fs::remove_file(worktree.join("edit.txt")).unwrap();
+        let dropped: std::collections::BTreeSet<_> = engine
+            .messages(&thread)
             .unwrap()
-            .count();
-        assert_eq!(left, 0);
+            .into_iter()
+            .filter(|message| message.created_at_ms >= second.started_at_ms)
+            .map(|message| message.id)
+            .collect();
+        assert!(dropped.contains(&prompt.id));
+
+        engine.revert_turn(&thread, second.turn).unwrap();
+        assert_eq!(
+            std::fs::read(worktree.join("edit.txt")).unwrap(),
+            b"before turn two"
+        );
+        assert_eq!(engine.turns(&thread).unwrap(), [first.clone()]);
+        assert_eq!(engine.messages(&thread).unwrap(), kept);
+        assert!(engine.list_sessions().is_empty());
+        let mut deleted = std::collections::BTreeSet::new();
+        while let Ok(event) = events.try_recv() {
+            if let EngineEvent::MessageDeleted { thread_id, id } = event {
+                assert_eq!(thread_id, thread);
+                assert!(deleted.insert(id));
+            }
+        }
+        assert_eq!(deleted, dropped);
+        let repo = Repository::open(project.path()).unwrap();
+        for phase in ["start", "end"] {
+            assert!(
+                repo.find_reference(&git::checkpoint_ref(&thread, first.turn, phase))
+                    .is_ok()
+            );
+            for turn in [second.turn, third.turn] {
+                assert!(
+                    repo.find_reference(&git::checkpoint_ref(&thread, turn, phase))
+                        .is_err()
+                );
+            }
+        }
+        let fresh = engine.start_agent(&thread).unwrap();
+        assert_ne!(fresh.id, session.id);
+        assert_eq!(fake.received("session/new").len(), 2);
+        assert!(fake.received("session/load").is_empty());
     }
 }

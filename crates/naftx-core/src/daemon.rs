@@ -75,7 +75,7 @@ pub struct Engine {
     sessions: SessionManager,
     agents: AgentManager,
     turns: Arc<git::TurnCheckpoints>,
-    /// Serializes starting an agent with deleting its thread, by thread id.
+    /// Serializes agent operations with rewinding or deleting their thread.
     thread_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     events: broadcast::Sender<EngineEvent>,
 }
@@ -304,6 +304,12 @@ impl Engine {
     }
 
     pub fn add_message(&self, thread_id: &str, role: Role, body: &str) -> Result<MessageRecord> {
+        let lock = self.thread_lock(thread_id);
+        let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        self.add_message_locked(thread_id, role, body)
+    }
+
+    fn add_message_locked(&self, thread_id: &str, role: Role, body: &str) -> Result<MessageRecord> {
         require_text("message", body, MAX_BODY_BYTES)?;
         let message = message_record(thread_id, role, body);
         self.db.insert_message(&message)?;
@@ -471,10 +477,12 @@ impl Engine {
     pub fn prompt_agent(&self, session_id: &str, text: &str) -> Result<MessageRecord> {
         require_text("message", text, MAX_BODY_BYTES)?;
         let (thread_id, agent_session_id) = self.agents.identify(session_id)?;
+        let lock = self.thread_lock(&thread_id);
+        let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         self.agents.prompt(session_id, text, || {
             self.db.add_agent_session(&thread_id, &agent_session_id)?;
-            let message = self.add_message(&thread_id, Role::User, text)?;
-            self.turns.begin(&thread_id);
+            let message = self.add_message_locked(&thread_id, Role::User, text)?;
+            self.turns.begin(&thread_id, message.created_at_ms);
             Ok(message)
         })
     }
