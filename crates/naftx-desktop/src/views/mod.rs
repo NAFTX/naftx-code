@@ -1,6 +1,7 @@
 //! The three panes and the privacy modal.
 
 mod agent;
+pub mod chat;
 pub mod conversation;
 pub mod inspector;
 pub mod privacy;
