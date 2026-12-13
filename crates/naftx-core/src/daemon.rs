@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::agent::{
     AgentBackend, AgentEvent, AgentKind, AgentManager, AgentSettings, AgentState, AgentUpdate,
-    BundledAdapters, StartPlan,
+    BundledAdapters, MODE_KEY, PLAN_MODE, StartPlan,
 };
 use crate::config::{self, Config};
 use crate::db::{self, Db, DeviceRecord, MessageRecord, Role, ThreadRecord, TurnRecord};
@@ -24,8 +24,10 @@ use crate::trust::{self, ProjectInspection, TrustedProject};
 use crate::{CoreError, Result, fsutil, handoff, telemetry, worktree};
 
 mod git;
+mod modes;
 
 pub use git::DiffTarget;
+pub use modes::ProjectMode;
 
 const EVENT_CAPACITY: usize = 1024;
 const MAX_TITLE_BYTES: usize = 512;
@@ -137,15 +139,34 @@ fn relay(db: &Db, events: &broadcast::Sender<EngineEvent>, event: AgentEvent) {
         }
         AgentEvent::Turn {
             thread_id,
+            user_message_id,
             agent,
             model,
             record,
         } => {
-            let kept = db.insert_turn_log(&thread_id, agent, model.as_deref(), &record, now_ms());
+            let kept = db.insert_turn_log(
+                &thread_id,
+                &user_message_id,
+                agent,
+                model.as_deref(),
+                &record,
+                now_ms(),
+            );
             if let Err(err) = kept {
                 eprintln!("naftxd: could not keep a turn record: {err}");
             }
             return;
+        }
+        AgentEvent::PlanEnded { thread_id } => {
+            let ended = db.thread(&thread_id).and_then(|thread| {
+                db.set_thread_mode(&thread_id, thread.permission_mode, false)?;
+                db.thread(&thread_id)
+            });
+            match ended {
+                Ok(thread) => EngineEvent::ThreadUpdated(thread),
+                // The thread is gone.
+                Err(_) => return,
+            }
         }
         AgentEvent::Setting {
             thread_id,
@@ -300,6 +321,8 @@ impl Engine {
             updated_at_ms: now,
             title_is_default,
             agent: None,
+            permission_mode: self.project_permission_mode(&project)?.effective,
+            plan: false,
         };
         self.db.insert_thread(&thread)?;
         self.emit(EngineEvent::ThreadCreated(thread.clone()));
@@ -388,12 +411,38 @@ impl Engine {
         Ok(message)
     }
 
+    /// Hard-deletes a message and makes every agent forget the thread: a
+    /// running one is stopped, and each is asked to erase its transcripts, so
+    /// that the next session is told only what is left. Refused while the
+    /// thread's agent is working.
     pub fn delete_message(&self, thread_id: &str, id: &str) -> Result<()> {
+        let lock = self.thread_lock(thread_id);
+        let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.db.messages(thread_id)?.iter().any(|m| m.id == id) {
+            return Err(CoreError::NotFound("message"));
+        }
+        self.require_idle(thread_id)?;
+        if !self.agents.stop_thread(thread_id) {
+            return Err(CoreError::Busy);
+        }
+        self.forget_agent_history(thread_id, "a message was deleted")?;
         self.db.delete_message(thread_id, id)?;
         self.emit(EngineEvent::MessageDeleted {
             thread_id: thread_id.to_owned(),
             id: id.to_owned(),
         });
+        Ok(())
+    }
+
+    /// Asks the agents to erase their own transcripts of the thread. Best
+    /// effort: a failure is logged.
+    fn forget_agent_history(&self, thread_id: &str, after: &str) -> Result<()> {
+        let history = self.db.agent_sessions(thread_id)?;
+        if !history.is_empty()
+            && let Err(err) = self.agents.delete_history(&self.home, &history)
+        {
+            eprintln!("naftxd: agent history was kept after {after}: {err}");
+        }
         Ok(())
     }
 
@@ -516,6 +565,11 @@ impl Engine {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_stop_timeout(&mut self, timeout: std::time::Duration) {
+        self.agents.set_stop_timeout(timeout);
+    }
+
     /// Terminal sessions: raw input and resizing.
     pub fn sessions(&self) -> &SessionManager {
         &self.sessions
@@ -532,7 +586,7 @@ impl Engine {
         let lock = self.thread_lock(thread_id);
         let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         let (thread_id, worktree) = self.trusted_worktree_for(thread_id)?;
-        if let Some((running, info)) = self.agents.running(&thread_id)
+        if let Some((running, info, false)) = self.agents.running(&thread_id)
             && running == agent
         {
             return Ok(info);
@@ -548,9 +602,19 @@ impl Engine {
             .filter(|_| up_to_date);
         let messages = self.db.messages(&thread_id)?;
         let handoff = handoff::build(agent, &messages, &self.db.turn_logs(&thread_id)?);
+        let record = self.db.thread(&thread_id)?;
+        let permission_mode_id = record.permission_mode.mode_id(agent);
+        let mode = if record.plan {
+            PLAN_MODE
+        } else {
+            permission_mode_id
+        };
+        let mut settings = vec![(MODE_KEY.to_owned(), mode.to_owned())];
+        settings.extend(self.db.thread_settings(&thread_id, agent)?);
         let plan = StartPlan {
             resume,
-            settings: self.db.thread_settings(&thread_id, agent)?,
+            settings,
+            permission_mode_id: permission_mode_id.to_owned(),
             handoff,
         };
         let info = self.agents.start(&thread_id, agent, &worktree, plan)?;
@@ -597,12 +661,6 @@ impl Engine {
             self.turns.begin(&thread_id, message.created_at_ms);
             Ok(message)
         })
-    }
-
-    /// Switches an agent session to one of the modes its agent offers. The
-    /// thread keeps the choice for later sessions.
-    pub fn set_agent_mode(&self, session_id: &str, mode: &str) -> Result<AgentSettings> {
-        self.agents.set_mode(session_id, mode)
     }
 
     /// Chooses a value for one of the agent's options, such as its model. The

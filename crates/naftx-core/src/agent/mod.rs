@@ -9,6 +9,7 @@ mod controls;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;
 mod kind;
+mod modes;
 mod process;
 mod state;
 mod turn;
@@ -21,7 +22,10 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
+pub(crate) use controls::MODE_KEY;
 pub use kind::AgentKind;
+pub(crate) use modes::PLAN_MODE;
+pub use modes::PermissionMode;
 pub use process::{ADAPTER_ENV, AgentBackend, AgentConnection, AgentProcess, BundledAdapters};
 pub use state::{
     AgentChange, AgentMode, AgentOption, AgentSettings, AgentState, AgentUpdate, ChoiceKind,
@@ -32,7 +36,7 @@ pub use state::{
 
 use self::connection::{Command, Opened, Reply, Resume};
 use self::turn::Shared;
-use crate::db::Role;
+use crate::db::{MessageRecord, Role};
 use crate::handoff::{Handoff, TurnRecord};
 use crate::pty::{SessionEvent, SessionInfo, SessionInterface};
 use crate::{CoreError, Result};
@@ -59,11 +63,18 @@ pub enum AgentEvent {
     /// What a finished turn did, for handing the thread to another session.
     Turn {
         thread_id: String,
+        /// The user message that opened the turn.
+        user_message_id: String,
         agent: AgentKind,
         model: Option<String>,
         record: TurnRecord,
     },
-    /// A mode or option of the thread's agent to remember.
+    /// A person approved the agent's plan, so it has stopped planning.
+    PlanEnded {
+        thread_id: String,
+    },
+    /// An option of the thread's agent to remember. Modes are not reported
+    /// here: only a client's choice of one is kept.
     Setting {
         thread_id: String,
         agent: AgentKind,
@@ -80,8 +91,11 @@ type Registry = Arc<Mutex<HashMap<String, Arc<Session>>>>;
 pub struct StartPlan {
     /// The agent's own id of the thread's last conversation with it.
     pub resume: Option<String>,
-    /// Remembered settings, by key.
+    /// Remembered settings, by key: the mode to start in, then options.
     pub settings: Vec<(String, String)>,
+    /// The thread's permission mode by the agent's id, to return to once it
+    /// stops planning.
+    pub permission_mode_id: String,
     /// Sent ahead of the first prompt unless the conversation is continued.
     pub handoff: Option<Handoff>,
 }
@@ -101,6 +115,8 @@ pub struct AgentManager {
     backend: Arc<dyn AgentBackend>,
     sessions: Registry,
     sink: Sink,
+    /// How long a stopped session has to end.
+    stop_timeout: Duration,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -123,20 +139,35 @@ impl AgentManager {
             backend,
             sessions: Registry::default(),
             sink: Arc::new(sink),
+            stop_timeout: STOP_TIMEOUT,
         }
     }
 
-    /// The agent the thread has running, if any.
-    pub fn running(&self, thread_id: &str) -> Option<(AgentKind, SessionInfo)> {
-        lock(&self.sessions)
+    #[cfg(test)]
+    pub(crate) fn set_stop_timeout(&mut self, timeout: Duration) {
+        self.stop_timeout = timeout;
+    }
+
+    /// The agent the thread has running, if any, and whether it has been told
+    /// to stop. A thread never has more than one.
+    pub fn running(&self, thread_id: &str) -> Option<(AgentKind, SessionInfo, bool)> {
+        let sessions = lock(&self.sessions);
+        let mut matching = sessions
             .values()
-            .find(|session| session.info.thread_id == thread_id)
-            .map(|session| (session.agent, session.info.clone()))
+            .filter(|session| session.info.thread_id == thread_id);
+        let session = matching.next()?;
+        debug_assert!(matching.next().is_none(), "two agents for one thread");
+        Some((
+            session.agent,
+            session.info.clone(),
+            session.shared.is_stopping(),
+        ))
     }
 
     /// Starts an agent in `cwd`, or returns the one the thread already has.
     /// A thread runs one agent at a time: one of another kind is stopped
-    /// first. Blocks until it is ready for a prompt.
+    /// first, and nothing starts until it has ended. Blocks until it is ready
+    /// for a prompt.
     ///
     /// Callers must not start the same thread's agent concurrently.
     pub fn start(
@@ -147,9 +178,11 @@ impl AgentManager {
         plan: StartPlan,
     ) -> Result<SessionInfo> {
         match self.running(thread_id) {
-            Some((running, info)) if running == agent => return Ok(info),
-            Some(_) => self.stop_matching(|info| info.thread_id == thread_id)?,
-            None => {}
+            Some((running, info, false)) if running == agent => return Ok(info),
+            // Still alive past its deadline: a second agent must not join it
+            // in the worktree.
+            Some(_) if !self.stop_thread(thread_id) => return Err(CoreError::Busy),
+            Some(_) | None => {}
         }
 
         let info = SessionInfo {
@@ -223,13 +256,14 @@ impl AgentManager {
     }
 
     /// Sends a prompt. `record` runs only once the agent has accepted the turn,
-    /// with the note to save when earlier context goes along with it.
-    pub fn prompt<T>(
+    /// with the note to save when earlier context goes along with it, and
+    /// returns the saved user message.
+    pub fn prompt(
         &self,
         id: &str,
         text: &str,
-        record: impl FnOnce(Option<&str>) -> Result<T>,
-    ) -> Result<T> {
+        record: impl FnOnce(Option<&str>) -> Result<MessageRecord>,
+    ) -> Result<MessageRecord> {
         let session = self.session(id)?;
         let note = lock(&session.handoff).as_ref().map(|h| h.note.clone());
         let recorded = session.shared.begin(|| record(note.as_deref()))?;
@@ -263,9 +297,20 @@ impl AgentManager {
         }
     }
 
-    /// Switches the session to one of the modes its agent offers.
+    /// Switches the session to one of the modes its agent offers, because a
+    /// client asked. No other change of mode may give the agent more reach.
     pub fn set_mode(&self, id: &str, mode: &str) -> Result<AgentSettings> {
-        self.setting(id, |reply| Command::SetMode(mode.to_owned(), reply))
+        let shared = self.session(id)?.shared.clone();
+        shared.expect_mode(mode);
+        let result = self.setting(id, |reply| Command::SetMode(mode.to_owned(), reply));
+        shared.mode_settled(mode);
+        result
+    }
+
+    /// Records the thread's permission mode, to return to after planning.
+    pub fn set_permission_mode_id(&self, id: &str, mode: &str) -> Result<()> {
+        self.session(id)?.shared.set_permission_mode_id(mode);
+        Ok(())
     }
 
     /// Chooses a value for one of the agent's options, such as its model.
@@ -291,38 +336,38 @@ impl AgentManager {
     /// Stops a session and waits for it to end.
     pub fn stop(&self, id: &str) -> Result<()> {
         self.session(id)?;
-        self.stop_matching(|info| info.id == id)
+        self.stop_matching(|info| info.id == id);
+        Ok(())
     }
 
-    pub fn stop_thread(&self, thread_id: &str) {
-        if let Err(err) = self.stop_matching(|info| info.thread_id == thread_id) {
-            eprintln!("naftxd: {err}");
-        }
+    /// Stops the thread's agent. `false` if it had not ended in time; it stays
+    /// told to stop.
+    pub fn stop_thread(&self, thread_id: &str) -> bool {
+        self.stop_matching(|info| info.thread_id == thread_id)
     }
 
     pub fn stop_all(&self) {
-        if let Err(err) = self.stop_matching(|_| true) {
-            eprintln!("naftxd: {err}");
-        }
+        self.stop_matching(|_| true);
     }
 
-    fn stop_matching(&self, matches: impl Fn(&SessionInfo) -> bool) -> Result<()> {
+    /// Returns whether every matching session ended before the deadline.
+    fn stop_matching(&self, matches: impl Fn(&SessionInfo) -> bool) -> bool {
         for session in lock(&self.sessions).values() {
             if matches(&session.info) {
                 session.shared.stopping();
                 let _ = session.commands.send(Command::Stop);
             }
         }
-        let deadline = Instant::now() + STOP_TIMEOUT;
-        while lock(&self.sessions).values().any(|s| matches(&s.info)) {
+        let deadline = Instant::now() + self.stop_timeout;
+        loop {
+            if !lock(&self.sessions).values().any(|s| matches(&s.info)) {
+                return true;
+            }
             if Instant::now() >= deadline {
-                return Err(CoreError::Agent(
-                    "The previous agent did not stop in time. No replacement was started.".into(),
-                ));
+                return false;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        Ok(())
     }
 
     /// Asks each agent to erase its own transcripts of the given sessions.
@@ -395,8 +440,11 @@ impl SessionTask {
         let StartPlan {
             resume,
             settings,
+            permission_mode_id,
             handoff,
         } = self.plan;
+        shared.set_permission_mode_id(&permission_mode_id);
+        shared.attach(Arc::downgrade(&shared), commands.downgrade());
         let opened = |result: Result<Opened>| match result {
             Ok(opened) => {
                 let session = Session {
@@ -408,7 +456,17 @@ impl SessionTask {
                     // A continued conversation needs no reminder.
                     handoff: Mutex::new(handoff.filter(|_| !opened.resumed)),
                 };
-                lock(&self.sessions).insert(self.info.id.clone(), Arc::new(session));
+                {
+                    let mut sessions = lock(&self.sessions);
+                    if sessions
+                        .values()
+                        .any(|other| other.info.thread_id == self.info.thread_id)
+                    {
+                        let _ = ready.send(Err(CoreError::Busy));
+                        return false;
+                    }
+                    sessions.insert(self.info.id.clone(), Arc::new(session));
+                }
                 (self.sink)(AgentEvent::Session(SessionEvent::Started(
                     self.info.clone(),
                 )));

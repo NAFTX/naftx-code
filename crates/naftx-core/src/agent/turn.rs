@@ -3,8 +3,12 @@
 //! Every change is numbered and published while the state is locked, so a
 //! snapshot and the stream of updates always agree.
 
-use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::time::Duration;
+
+use tokio::sync::mpsc::WeakUnboundedSender;
 
 use agent_client_protocol::Agent;
 use agent_client_protocol::v1::schema::{
@@ -15,13 +19,15 @@ use agent_client_protocol::v1::schema::{
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 
-use super::controls::{ControlChange, Controls};
+use super::connection::Command;
+use super::controls::{ControlChange, Controls, MODE_KEY};
+use super::modes::{self, PLAN_MODE};
 use super::{
     AgentChange, AgentEvent, AgentKind, AgentSettings, AgentState, AgentUpdate, ChoiceKind,
     PermissionChoice, PermissionPrompt, PlanEntry, PlanPriority, PlanStatus, Sink, ToolActivity,
     ToolContent, ToolKind, ToolLocation, ToolStatus, TurnOutcome,
 };
-use crate::db::Role;
+use crate::db::{MessageRecord, Role};
 use crate::handoff::{PlanSummary, ToolSummary, TurnRecord};
 use crate::{CoreError, Result};
 
@@ -35,12 +41,18 @@ pub(super) const MAX_DETAIL_CHARS: usize = 8000;
 pub(super) const MAX_CONTENT_CHARS: usize = 32_000;
 pub(super) const MAX_CONTENT_ITEMS: usize = 20;
 pub(super) const MAX_LOCATIONS: usize = 50;
+/// How long putting a mode back may take.
+const MODE_TIMEOUT: Duration = Duration::from_secs(30);
+/// An agent that keeps raising its own mode past this is stopped.
+const MAX_MODE_REVERTS: u8 = 3;
 
 pub(super) struct Shared {
     pub(super) interrupt: tokio::sync::Notify,
     inner: Mutex<Inner>,
     sink: Sink,
     agent: AgentKind,
+    /// The session's command queue, to put its mode back.
+    control: OnceLock<(Weak<Shared>, WeakUnboundedSender<Command>)>,
 }
 
 type Answer = Box<dyn FnOnce(Option<String>) + Send>;
@@ -56,7 +68,21 @@ struct Inner {
     /// What each tool call of this turn is about to do, by tool call id.
     details: HashMap<String, String>,
     message_id: Option<MessageId>,
+    /// The user message that opened the turn in progress.
+    opener: Option<String>,
     controls: Controls,
+    /// Modes being asked for, so that the agent may report them.
+    expected: Vec<String>,
+    /// The thread's permission mode, by the agent's id.
+    permission_mode: String,
+    /// A mode the agent reported and is being moved out of.
+    overridden: Option<String>,
+    reverts: u8,
+    /// Approval requests that would end planning.
+    plan_requests: HashSet<String>,
+    plan_approved: bool,
+    /// The session is being stopped because its mode could not be kept.
+    halted: bool,
     cancelling: bool,
     stopping: bool,
 }
@@ -247,6 +273,31 @@ impl Shared {
             }),
             sink,
             agent,
+            control: OnceLock::new(),
+        }
+    }
+
+    /// Gives the state the means to send its session commands.
+    pub(super) fn attach(&self, me: Weak<Self>, commands: WeakUnboundedSender<Command>) {
+        let _ = self.control.set((me, commands));
+    }
+
+    pub(super) fn set_permission_mode_id(&self, mode: &str) {
+        self.lock().permission_mode = mode.to_owned();
+    }
+
+    /// A client asked for `mode`.
+    pub(super) fn expect_mode(&self, mode: &str) {
+        let mut inner = self.lock();
+        inner.expected.push(mode.to_owned());
+        inner.reverts = 0;
+        inner.plan_approved = false;
+    }
+
+    pub(super) fn mode_settled(&self, mode: &str) {
+        let mut inner = self.lock();
+        if let Some(index) = inner.expected.iter().position(|m| m == mode) {
+            inner.expected.remove(index);
         }
     }
 
@@ -286,14 +337,16 @@ impl Shared {
     /// new choices for the thread.
     fn change_controls(&self, inner: &mut Inner, change: ControlChange) {
         let before = inner.controls.remembered();
+        let was = inner.controls.settings.mode.clone();
         inner.controls.apply(change);
+        self.check_mode(inner, was);
         if inner.controls.settings == inner.state.settings {
             return;
         }
         let settings = inner.controls.settings.clone();
         self.publish(inner, AgentChange::Settings(settings));
         for (key, value) in inner.controls.remembered() {
-            if !before.contains(&(key.clone(), value.clone())) {
+            if key != MODE_KEY && !before.contains(&(key.clone(), value.clone())) {
                 (self.sink)(AgentEvent::Setting {
                     thread_id: inner.state.thread_id.clone(),
                     agent: self.agent,
@@ -302,6 +355,107 @@ impl Shared {
                 });
             }
         }
+    }
+
+    /// Undoes a move, which no client asked for, to a mode that lets the
+    /// agent do more, and returns to the thread's mode once an approved plan
+    /// ends.
+    fn check_mode(&self, inner: &mut Inner, was: Option<String>) {
+        let (Some(was), Some(now)) = (was, inner.controls.settings.mode.clone()) else {
+            return;
+        };
+        if was == now || now == PLAN_MODE || inner.expected.contains(&now) {
+            return;
+        }
+        // The same move, reported a second way.
+        if inner.overridden.as_ref() == Some(&now) {
+            inner.controls.settings.mode = Some(was);
+            return;
+        }
+        let back = if was == PLAN_MODE && inner.plan_approved {
+            inner.plan_approved = false;
+            (self.sink)(AgentEvent::PlanEnded {
+                thread_id: inner.state.thread_id.clone(),
+            });
+            let chosen = inner.permission_mode.clone();
+            let back = if inner.controls.has_mode(&chosen) {
+                chosen
+            } else {
+                match inner.controls.supervised() {
+                    Some(ask) => ask.to_owned(),
+                    None => return,
+                }
+            };
+            if back == now {
+                return;
+            }
+            back
+        } else if modes::reach(&now) > modes::reach(&was) {
+            let back = inner.expected.last().cloned().unwrap_or(was);
+            let note = format!(
+                "The agent tried to switch to {}; kept {}",
+                mode_name(inner, &now),
+                mode_name(inner, &back),
+            );
+            self.save(inner, Role::System, note);
+            inner.reverts += 1;
+            if inner.reverts > MAX_MODE_REVERTS {
+                self.halt(inner);
+            }
+            back
+        } else {
+            return;
+        };
+        inner.controls.settings.mode = Some(back.clone());
+        inner.overridden = Some(now);
+        if !inner.halted {
+            self.request_mode(inner, back);
+        }
+    }
+
+    fn send(&self, command: Command) -> bool {
+        let commands = self.control.get().and_then(|(_, weak)| weak.upgrade());
+        commands.is_some_and(|commands| commands.send(command).is_ok())
+    }
+
+    /// Puts the agent into `mode`, stopping it if it will not go.
+    fn request_mode(&self, inner: &mut Inner, mode: String) {
+        let Some((me, _)) = self.control.get() else {
+            return;
+        };
+        let me = me.clone();
+        let (reply, result) = mpsc::sync_channel(1);
+        if !self.send(Command::SetMode(mode.clone(), reply)) {
+            return;
+        }
+        inner.expected.push(mode.clone());
+        std::thread::spawn(move || {
+            let done = matches!(result.recv_timeout(MODE_TIMEOUT), Ok(Ok(())));
+            let Some(shared) = me.upgrade() else {
+                return;
+            };
+            shared.mode_settled(&mode);
+            let mut inner = shared.lock();
+            inner.overridden = None;
+            if !done && !inner.stopping {
+                shared.halt(&mut inner);
+            }
+        });
+    }
+
+    /// Ends a session whose mode cannot be kept.
+    fn halt(&self, inner: &mut Inner) {
+        if inner.halted {
+            return;
+        }
+        inner.halted = true;
+        inner.stopping = true;
+        let note = format!(
+            "{} would not stay in the chosen mode, so it was stopped.",
+            self.agent.name()
+        );
+        self.save(inner, Role::System, note);
+        self.send(Command::Stop);
     }
 
     pub(super) fn apply_controls(&self, change: ControlChange) {
@@ -570,6 +724,16 @@ impl Shared {
             detail,
             choices,
         };
+        let switches_mode = fields.kind
+            == Some(agent_client_protocol::v1::schema::ToolKind::SwitchMode)
+            || inner
+                .state
+                .tools
+                .iter()
+                .any(|tool| tool.id == tool_id && tool.kind == ToolKind::SwitchMode);
+        if switches_mode && inner.state.settings.mode.as_deref() == Some(PLAN_MODE) {
+            inner.plan_requests.insert(prompt.id.clone());
+        }
         inner.pending.insert(
             prompt.id.clone(),
             Box::new(move |choice| {
@@ -592,13 +756,17 @@ impl Shared {
             .iter()
             .find(|prompt| prompt.id == request_id)
             .ok_or(CoreError::NotFound("approval request"))?;
-        if !prompt.choices.iter().any(|choice| choice.id == choice_id) {
+        let Some(choice) = prompt.choices.iter().find(|choice| choice.id == choice_id) else {
             return Err(CoreError::Invalid("not one of the offered choices".into()));
-        }
+        };
+        let allows = matches!(choice.kind, ChoiceKind::AllowOnce | ChoiceKind::AllowAlways);
         let responder = inner
             .pending
             .remove(request_id)
             .ok_or(CoreError::NotFound("approval request"))?;
+        if inner.plan_requests.remove(request_id) && allows {
+            inner.plan_approved = true;
+        }
         responder(Some(choice_id.to_owned()));
         let request_id = request_id.to_owned();
         self.publish(&mut inner, AgentChange::PermissionResolved { request_id });
@@ -607,7 +775,10 @@ impl Shared {
 
     /// Starts a turn, first running `record` so that nothing is saved when the
     /// agent is not free to take it.
-    pub(super) fn begin<T>(&self, record: impl FnOnce() -> Result<T>) -> Result<T> {
+    pub(super) fn begin(
+        &self,
+        record: impl FnOnce() -> Result<MessageRecord>,
+    ) -> Result<MessageRecord> {
         let mut inner = self.lock();
         if inner.state.busy || inner.stopping {
             return Err(CoreError::Busy);
@@ -615,12 +786,16 @@ impl Shared {
         // Text that arrived between turns comes before the new message.
         self.commit(&mut inner);
         let recorded = record()?;
+        inner.opener = Some(recorded.id.clone());
         inner.cancelling = false;
         inner.details.clear();
         inner.turn_model = (self.agent == AgentKind::Codex)
             .then(|| inner.state.settings.model().map(str::to_owned))
             .flatten();
         inner.message_id = None;
+        inner.plan_requests.clear();
+        inner.plan_approved = false;
+        inner.reverts = 0;
         self.publish(&mut inner, AgentChange::TurnStarted);
         Ok(recorded)
     }
@@ -657,6 +832,7 @@ impl Shared {
         let name = self.agent.name();
         let notice = match (outcome, &detail) {
             (TurnOutcome::Completed, _) => None,
+            (TurnOutcome::Cancelled, _) if inner.halted => None,
             (TurnOutcome::Cancelled, _) => Some("Stopped by you.".to_owned()),
             (TurnOutcome::LimitReached, _) => Some(format!("{name} reached a limit and stopped.")),
             (TurnOutcome::Refused, _) => Some(format!("{name} declined to continue.")),
@@ -669,9 +845,12 @@ impl Shared {
             self.save(inner, Role::System, notice);
         }
         let record = turn_record(&inner.state);
-        if !record.is_empty() {
+        if let Some(user_message_id) = inner.opener.take()
+            && !record.is_empty()
+        {
             (self.sink)(AgentEvent::Turn {
                 thread_id: inner.state.thread_id.clone(),
+                user_message_id,
                 agent: self.agent,
                 model: inner
                     .turn_model
@@ -686,6 +865,10 @@ impl Shared {
     /// Records that the session is ending because a client asked.
     pub(super) fn stopping(&self) {
         self.lock().stopping = true;
+    }
+
+    pub(super) fn is_stopping(&self) -> bool {
+        self.lock().stopping
     }
 
     /// Settles everything once the agent is gone.
@@ -709,6 +892,14 @@ impl Shared {
         }
         inner.link = None;
     }
+}
+
+fn mode_name(inner: &Inner, id: &str) -> String {
+    let modes = &inner.controls.settings.modes;
+    modes
+        .iter()
+        .find(|mode| mode.id == id)
+        .map_or_else(|| id.to_owned(), |mode| mode.name.clone())
 }
 
 #[cfg(test)]

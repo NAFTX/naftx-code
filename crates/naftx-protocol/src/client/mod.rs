@@ -16,9 +16,10 @@ use ureq::http::Response;
 
 use crate::{
     AgentKind, AgentPrompt, AgentSettings, AgentState, ApiError, CreateThread, Device, Health,
-    Message, PairRequest, PairResponse, PairingCode, PermissionAnswer, PostMessage,
-    ProjectUntrustedError, RenameThread, Session, SessionInput, SessionSize, SetMode, SetOption,
-    Settings, StartSession, Thread, ThreadDeletion, UpdateTelemetry,
+    Message, PairRequest, PairResponse, PairingCode, PermissionAnswer, PermissionMode, PostMessage,
+    ProjectPermissionMode, ProjectUntrustedError, RenameThread, Session, SessionInput, SessionSize,
+    SetMode, SetOption, Settings, StartSession, Thread, ThreadDeletion,
+    UpdateDefaultPermissionMode, UpdateProjectPermissionMode, UpdateTelemetry, UpdateThreadMode,
 };
 
 pub use detach::spawn_detached;
@@ -220,6 +221,44 @@ impl Client {
         json(response.map_err(transport)?)
     }
 
+    /// Sets the permission mode new threads start in. Local clients only.
+    pub fn set_default_permission_mode(&self, mode: PermissionMode) -> Result<Settings> {
+        let body = UpdateDefaultPermissionMode {
+            permission_mode: mode,
+        };
+        self.put("/api/settings/permission-mode", &body)
+    }
+
+    /// What new threads of the project at `path` start in.
+    pub fn project_permission_mode(&self, path: &str) -> Result<ProjectPermissionMode> {
+        let request = self.agent.get(self.url("/api/projects/mode"));
+        let response = request
+            .query("path", path)
+            .header("authorization", self.bearer())
+            .call();
+        json(response.map_err(transport)?)
+    }
+
+    /// Sets, or with `None` removes, a project's default. Local clients only.
+    pub fn set_project_permission_mode(
+        &self,
+        path: &str,
+        mode: Option<PermissionMode>,
+    ) -> Result<ProjectPermissionMode> {
+        let body = UpdateProjectPermissionMode {
+            path: path.to_owned(),
+            permission_mode: mode,
+        };
+        self.put("/api/projects/mode", &body)
+    }
+
+    /// Changes a thread's permission mode, whether it is planning, or both. A
+    /// running agent follows.
+    pub fn set_thread_mode(&self, thread_id: &str, update: UpdateThreadMode) -> Result<Thread> {
+        let path = format!("/api/threads/{}/mode", segment(thread_id)?);
+        self.put(&path, &update)
+    }
+
     pub fn threads(&self) -> Result<Vec<Thread>> {
         self.get("/api/threads")
     }
@@ -368,7 +407,8 @@ impl Client {
     }
 
     /// Switches an agent session to one of the modes in its
-    /// [`AgentSettings`]. The thread keeps the choice.
+    /// [`AgentSettings`]. A permission mode or planning becomes the thread's
+    /// choice.
     pub fn set_agent_mode(&self, session_id: &str, mode_id: &str) -> Result<AgentSettings> {
         let path = format!("/api/sessions/{}/mode", segment(session_id)?);
         let body = SetMode {

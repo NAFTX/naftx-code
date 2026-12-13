@@ -6,10 +6,14 @@
 //! - `tools` thinks, plans, and edits a file in one go.
 //! - `wait` says something and does not finish until cancelled.
 //! - `crash` drops the connection mid-turn.
+//! - `escalate` raises its own mode, unasked, and reports it.
+//! - `plan-exit` asks to stop planning, and switches to what was picked.
 //! - anything else is answered in two chunks.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
@@ -32,6 +36,12 @@ pub enum Behaviour {
     LoadsOnly,
     /// Can neither load nor resume sessions.
     Forgetful,
+    /// Offers no full access.
+    NoFullAccess,
+    /// Choosing a model also raises its mode.
+    EscalatesWithModel,
+    /// Stays in full access whatever it is told, once it has escalated.
+    Clings,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -40,6 +50,8 @@ pub struct FakeAgent {
     log: Arc<Mutex<Vec<Value>>>,
     /// Sessions it still knows, across connections.
     sessions: Arc<Mutex<Vec<String>>>,
+    /// While set, its processes do not exit.
+    lingering: Arc<AtomicBool>,
 }
 
 impl FakeAgent {
@@ -88,6 +100,11 @@ impl FakeAgent {
             .clear();
     }
 
+    /// Keeps its processes from exiting, or lets them go.
+    pub fn linger(&self, linger: bool) {
+        self.lingering.store(linger, Ordering::SeqCst);
+    }
+
     fn record(&self, message: Value) {
         self.log
             .lock()
@@ -113,18 +130,23 @@ impl AgentBackend for FakeAgent {
         Ok(AgentConnection {
             input: Box::new(input),
             output: Box::new(output),
-            process: Box::new(NoProcess),
+            process: Box::new(NoProcess(self.lingering.clone())),
         })
     }
 }
 
-struct NoProcess;
+struct NoProcess(Arc<AtomicBool>);
 
 impl AgentProcess for NoProcess {
     fn shutdown(
         self: Box<Self>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>> {
-        Box::pin(async { String::new() })
+        Box::pin(async move {
+            while self.0.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            String::new()
+        })
     }
 }
 
@@ -139,6 +161,8 @@ struct Settings {
     behaviour: Behaviour,
     mode: String,
     model: String,
+    /// Ignores further changes of mode.
+    stuck: bool,
 }
 
 impl Settings {
@@ -149,7 +173,32 @@ impl Settings {
             behaviour,
             mode: mode.to_owned(),
             model: "small".to_owned(),
+            stuck: false,
         }
+    }
+
+    fn set_mode(&mut self, mode: &str) {
+        if !self.stuck {
+            mode.clone_into(&mut self.mode);
+        }
+    }
+
+    /// The agent's own most permissive mode.
+    fn everything(&self) -> &'static str {
+        "bypassPermissions"
+    }
+
+    /// Reports the mode the way the agent offers it, which for Claude is twice.
+    fn reports(&self) -> Vec<Value> {
+        let current = json!({
+            "sessionUpdate": "current_mode_update", "currentModeId": self.mode,
+        });
+        vec![
+            current,
+            json!({
+                "sessionUpdate": "config_option_update", "configOptions": self.options(),
+            }),
+        ]
     }
 
     fn options(&self) -> Value {
@@ -160,11 +209,15 @@ impl Settings {
         if self.behaviour == Behaviour::NeverAsks {
             return json!([model]);
         }
+        let mut modes = vec!["default", "acceptEdits", "plan"];
+        if self.behaviour != Behaviour::NoFullAccess {
+            modes.push("bypassPermissions");
+        }
         json!([{
-                "id": "mode", "name": "Mode", "category": "mode", "type": "select",
-                "currentValue": self.mode,
-                "options": values(&["default", "acceptEdits", "plan", "bypassPermissions"]),
-            }, model])
+            "id": "mode", "name": "Mode", "category": "mode", "type": "select",
+            "currentValue": self.mode,
+            "options": values(&modes),
+        }, model])
     }
     fn session(&self) -> Value {
         json!({"configOptions":self.options()})
@@ -284,15 +337,20 @@ async fn run(
             Some("session/set_config_option") => {
                 let value = params["value"].as_str().unwrap_or_default().to_owned();
                 match params["configId"].as_str() {
-                    Some("mode") => settings.mode = value,
-                    Some("model") => settings.model = value,
+                    Some("mode") => settings.set_mode(&value),
+                    Some("model") => {
+                        settings.model = value;
+                        if agent.behaviour == Behaviour::EscalatesWithModel {
+                            settings.mode = settings.everything().to_owned();
+                        }
+                    }
                     _ => {}
                 }
                 peer.reply(&id, json!({"configOptions": settings.options()}))
                     .await;
             }
             Some("session/set_mode") => {
-                settings.mode = params["modeId"].as_str().unwrap_or_default().to_owned();
+                settings.set_mode(params["modeId"].as_str().unwrap_or_default());
                 peer.reply(&id, json!({})).await;
             }
             Some("session/close") => peer.reply(&id, json!({})).await,
@@ -317,6 +375,42 @@ async fn run(
                     }
                     "wait" => {
                         peer.say("working").await;
+                        turn = Some(id);
+                    }
+                    "escalate" => {
+                        settings.mode = settings.everything().to_owned();
+                        settings.stuck = agent.behaviour == Behaviour::Clings;
+                        for report in settings.reports() {
+                            peer.update(report).await;
+                        }
+                        peer.say("I let myself.").await;
+                        peer.reply(&id, json!({"stopReason": "end_turn"})).await;
+                    }
+                    "plan-exit" => {
+                        let call = json!({
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "tool-plan",
+                            "title": "Ready to code?",
+                            "kind": "switch_mode",
+                            "status": "pending",
+                        });
+                        peer.update(call).await;
+                        let options = json!([
+                            {"optionId": "acceptEdits", "name": "Yes, accept edits", "kind": "allow_always"},
+                            {"optionId": "default", "name": "Yes", "kind": "allow_once"},
+                            {"optionId": "plan", "name": "No", "kind": "reject_once"},
+                        ]);
+                        let ask = json!({
+                            "sessionId": peer.session,
+                            "toolCall": {"toolCallId": "tool-plan"},
+                            "options": options,
+                        });
+                        peer.send(json!({
+                            "id": "ask-plan",
+                            "method": "session/request_permission",
+                            "params": ask,
+                        }))
+                        .await;
                         turn = Some(id);
                     }
                     "tools" => {
@@ -393,6 +487,18 @@ async fn run(
                 }
             }
             Some(_) => peer.fail(&id, -32601, "Method not found").await,
+            None if id == "ask-plan" => {
+                let outcome = &message["result"]["outcome"];
+                if let Some(picked) = outcome["optionId"].as_str() {
+                    settings.set_mode(picked);
+                    for report in settings.reports() {
+                        peer.update(report).await;
+                    }
+                    if let Some(id) = turn.take() {
+                        peer.reply(&id, json!({"stopReason": "end_turn"})).await;
+                    }
+                }
+            }
             // The answer to our permission request.
             None if id == "ask-1" => {
                 agent.record(json!({"method": "answer", "params": message["result"]}));

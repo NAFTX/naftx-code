@@ -11,7 +11,8 @@ use naftx_protocol::discovery::DaemonFile;
 use naftx_protocol::server::Daemon;
 use naftx_protocol::{
     AgentChange, AgentKind, CODE_PROJECT_UNTRUSTED, ChoiceKind, ClientMessage, ModePreset,
-    Provider, Role, ServerEvent, SessionInterface, ToolContent, ToolKind, TurnOutcome,
+    PermissionMode, Provider, Role, ServerEvent, SessionInterface, ToolContent, ToolKind,
+    TurnOutcome, UpdateThreadMode,
 };
 
 struct TestDaemon {
@@ -369,7 +370,27 @@ fn a_thread_moves_between_agents_and_keeps_its_choices() {
     let daemon = TestDaemon::start();
     daemon.client.trust_project(daemon.project()).unwrap();
     let (device, _) = daemon.pair();
+    // Paired devices read the defaults, and only local clients set them.
+    assert_eq!(
+        device.settings().unwrap().default_permission_mode,
+        PermissionMode::FullAccess
+    );
+    assert_eq!(
+        status(device.set_default_permission_mode(PermissionMode::Supervised)),
+        403
+    );
+    assert_eq!(
+        status(device.set_project_permission_mode(daemon.project(), None)),
+        403
+    );
+    daemon
+        .client
+        .set_project_permission_mode(daemon.project(), Some(PermissionMode::Supervised))
+        .unwrap();
+    let project = device.project_permission_mode(daemon.project()).unwrap();
+    assert_eq!(project.effective, PermissionMode::Supervised);
     let thread = daemon.client.create_thread("", daemon.project()).unwrap();
+    assert_eq!(thread.permission_mode, PermissionMode::Supervised);
     let mut events = daemon.client.subscribe().unwrap();
 
     let claude = device
@@ -380,6 +401,7 @@ fn a_thread_moves_between_agents_and_keeps_its_choices() {
     let ask = &state.settings.modes[0];
     assert_eq!(state.settings.mode.as_deref(), Some(ask.id.as_str()));
     assert_eq!(ask.preset, Some(ModePreset::Supervised));
+    // A paired device may choose the thread's mode, as it may approve actions.
     let settings = device.set_agent_mode(&claude.id, "acceptEdits").unwrap();
     assert_eq!(settings.mode.as_deref(), Some("acceptEdits"));
     let settings = device
@@ -419,6 +441,14 @@ fn a_thread_moves_between_agents_and_keeps_its_choices() {
     );
     assert_eq!(messages.last().unwrap().provider, Some(Provider::Codex));
 
+    // An agent raising its own mode is neither accepted nor remembered.
+    device.prompt(&codex.id, "escalate").unwrap();
+    assert_eq!(turn_end(&mut events), TurnOutcome::Completed);
+    let kept = device.threads().unwrap().pop().unwrap();
+    assert_eq!(kept.permission_mode, PermissionMode::AutoAcceptEdits);
+    let mode = device.agent_state(&codex.id).unwrap().settings.mode;
+    assert_eq!(mode.as_deref(), Some("auto"));
+
     // Back on Claude, the thread's choices are restored.
     let claude = device
         .start_session(&thread.id, AgentKind::Claude, 0, 0)
@@ -426,6 +456,15 @@ fn a_thread_moves_between_agents_and_keeps_its_choices() {
     let settings = device.agent_state(&claude.id).unwrap().settings;
     assert_eq!(settings.mode.as_deref(), Some("acceptEdits"));
     assert_eq!(settings.options[0].value, "large");
+
+    let update = UpdateThreadMode {
+        permission_mode: Some(PermissionMode::FullAccess),
+        plan: None,
+    };
+    let changed = device.set_thread_mode(&thread.id, update).unwrap();
+    assert_eq!(changed.permission_mode, PermissionMode::FullAccess);
+    let settings = device.agent_state(&claude.id).unwrap().settings;
+    assert_eq!(settings.mode.as_deref(), Some("bypassPermissions"));
 }
 
 #[test]

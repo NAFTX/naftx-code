@@ -23,6 +23,8 @@ fn thread(id: &str) -> Thread {
         created_at_ms: 0,
         updated_at_ms: 0,
         provider: None,
+        permission_mode: Default::default(),
+        plan: false,
     }
 }
 
@@ -128,6 +130,7 @@ fn open(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
             privacy_prompt_answered: true,
             theme: "naftx-night".into(),
             do_not_track: false,
+            default_permission_mode: Default::default(),
         };
         shell
             .state

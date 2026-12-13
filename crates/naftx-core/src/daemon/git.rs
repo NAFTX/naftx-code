@@ -276,7 +276,7 @@ impl Engine {
         Ok(diff)
     }
 
-    fn require_idle(&self, thread_id: &str) -> Result<()> {
+    pub(super) fn require_idle(&self, thread_id: &str) -> Result<()> {
         for session in self.agents.list() {
             if session.thread_id == thread_id {
                 match self.agents.state(&session.id) {
@@ -297,25 +297,14 @@ impl Engine {
         let (thread_id, worktree) = self.existing_worktree(thread_id)?;
         self.require_idle(&thread_id)?;
         let record = self.db.turn(&thread_id, turn)?;
-        self.agents.stop_thread(&thread_id);
-        if self
-            .agents
-            .list()
-            .iter()
-            .any(|session| session.thread_id == thread_id)
-        {
+        if !self.agents.stop_thread(&thread_id) {
             return Err(CoreError::Busy);
         }
         git::restore(&worktree, &record.start_commit)?;
         let status = git::status(&worktree)?;
         // The agents' transcripts hold the turns being dropped. Ask them to
         // forget those sessions; the next one gets the remaining history.
-        let history = self.db.agent_sessions(&thread_id)?;
-        if !history.is_empty()
-            && let Err(err) = self.agents.delete_history(&self.home, &history)
-        {
-            eprintln!("naftxd: agent history was kept after a rewind: {err}");
-        }
+        self.forget_agent_history(&thread_id, "a rewind")?;
         git::checkpoint::delete_turn_refs(&worktree, &thread_id, turn)?;
         for id in self.db.rewind_turn(&record)? {
             self.emit(EngineEvent::MessageDeleted {

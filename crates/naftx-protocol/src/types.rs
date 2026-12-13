@@ -18,6 +18,10 @@ pub struct Settings {
     pub telemetry_enabled: bool,
     pub privacy_prompt_answered: bool,
     pub theme: String,
+    /// The permission mode new threads start in, unless their project has its
+    /// own.
+    #[serde(default)]
+    pub default_permission_mode: PermissionMode,
     /// The daemon's environment has `DO_NOT_TRACK=1`, which overrides opt-in.
     pub do_not_track: bool,
 }
@@ -37,6 +41,12 @@ pub struct Thread {
     /// The agent last started for the thread.
     #[serde(default)]
     pub provider: Option<Provider>,
+    /// What the thread's agent may do without asking.
+    #[serde(default)]
+    pub permission_mode: PermissionMode,
+    /// The agent plans and does not change anything.
+    #[serde(default)]
+    pub plan: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,12 +300,14 @@ pub enum ServerEvent {
 mod agent;
 mod controls;
 mod git;
+mod modes;
 mod thread;
 mod trust;
 
 pub use agent::*;
 pub use controls::*;
 pub use git::*;
+pub use modes::*;
 pub use thread::*;
 pub use trust::*;
 

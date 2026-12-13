@@ -16,6 +16,8 @@ fn thread(id: &str) -> Thread {
         created_at_ms: 0,
         updated_at_ms: 0,
         provider: None,
+        permission_mode: Default::default(),
+        plan: false,
     }
 }
 
@@ -41,6 +43,7 @@ fn open(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
             telemetry_enabled: false,
             privacy_prompt_answered: true,
             theme: "naftx-night".into(),
+            default_permission_mode: Default::default(),
             do_not_track: false,
         };
         shell
@@ -277,6 +280,7 @@ fn privacy_modal_is_navigable_and_activatable_by_keyboard(cx: &mut TestAppContex
             privacy_prompt_answered: false,
             theme: "naftx-night".into(),
             do_not_track: false,
+            default_permission_mode: Default::default(),
         };
         shell.state.connected(settings, vec![thread("a")]);
         shell.sync(window, cx);

@@ -13,12 +13,12 @@ use agent_client_protocol::v1::schema::{
 use super::{AgentMode, AgentOption, AgentSettings, ModePreset, OptionCategory, OptionValue};
 
 /// The key a thread's chosen mode is remembered under.
-pub(super) const MODE_KEY: &str = "mode";
+pub(crate) const MODE_KEY: &str = "mode";
 /// The prefix of the keys chosen options are remembered under.
 pub(super) const OPTION_KEY: &str = "option:";
 
 /// A change an agent confirmed.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) enum ControlChange {
     /// Its options, in full, as it now has them.
     Options(Vec<SessionConfigOption>),

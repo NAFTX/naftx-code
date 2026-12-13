@@ -10,7 +10,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use crate::agent::AgentKind;
+use crate::agent::{AgentKind, PermissionMode};
 use crate::handoff::{StoredTurn, TurnRecord as TurnLog};
 use crate::trust::TrustedProject;
 use crate::{CoreError, Result};
@@ -99,6 +99,19 @@ CREATE TABLE trusted_projects (
 ",
     // 4: agent turns and the worktree checkpoints taken around them.
     turns::SCHEMA,
+    // 5: the permission mode chosen for a thread, and projects' defaults for
+    // new ones. Threads that already exist were started supervised and stay so.
+    // Modes used to be remembered per agent, including ones the agent chose
+    // itself, so those are dropped.
+    "
+ALTER TABLE threads ADD COLUMN permission_mode TEXT NOT NULL DEFAULT 'supervised';
+ALTER TABLE threads ADD COLUMN plan INTEGER NOT NULL DEFAULT 0;
+DELETE FROM thread_settings WHERE key = 'mode';
+CREATE TABLE project_modes (
+    project_key     TEXT PRIMARY KEY,
+    permission_mode TEXT NOT NULL
+);
+",
 ];
 
 /// Brings the schema up to date.
@@ -133,6 +146,10 @@ pub struct ThreadRecord {
     pub title_is_default: bool,
     /// The agent last started for the thread.
     pub agent: Option<AgentKind>,
+    /// What the thread's agent may do without asking.
+    pub permission_mode: PermissionMode,
+    /// The agent plans and does not change anything.
+    pub plan: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,8 +231,9 @@ impl Db {
     pub fn insert_thread(&self, thread: &ThreadRecord) -> Result<()> {
         self.conn().execute(
             "INSERT INTO threads
-               (id, title, project_path, created_at_ms, updated_at_ms, title_is_default, agent)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+               (id, title, project_path, created_at_ms, updated_at_ms, title_is_default, agent,
+                permission_mode, plan)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 thread.id,
                 thread.title,
@@ -223,7 +241,9 @@ impl Db {
                 thread.created_at_ms,
                 thread.updated_at_ms,
                 thread.title_is_default,
-                thread.agent.map(AgentKind::as_str)
+                thread.agent.map(AgentKind::as_str),
+                thread.permission_mode.as_str(),
+                thread.plan
             ],
         )?;
         Ok(())
@@ -233,7 +253,8 @@ impl Db {
     pub fn threads(&self) -> Result<Vec<ThreadRecord>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id, title, project_path, created_at_ms, updated_at_ms, title_is_default, agent
+            "SELECT id, title, project_path, created_at_ms, updated_at_ms, title_is_default, agent,
+                    permission_mode, plan
              FROM threads ORDER BY updated_at_ms DESC, rowid DESC",
         )?;
         let rows = stmt.query_map([], thread_from_row)?;
@@ -243,7 +264,8 @@ impl Db {
     pub fn thread(&self, id: &str) -> Result<ThreadRecord> {
         self.conn()
             .query_row(
-                "SELECT id, title, project_path, created_at_ms, updated_at_ms, title_is_default, agent
+                "SELECT id, title, project_path, created_at_ms, updated_at_ms, title_is_default,
+                        agent, permission_mode, plan
                  FROM threads WHERE id = ?1",
                 [id],
                 thread_from_row,
@@ -284,6 +306,49 @@ impl Db {
         Ok(changed > 0)
     }
 
+    /// Records a thread's permission mode and whether it is planning. Returns
+    /// whether either changed.
+    pub fn set_thread_mode(&self, id: &str, mode: PermissionMode, plan: bool) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE threads SET permission_mode = ?2, plan = ?3
+             WHERE id = ?1 AND (permission_mode IS NOT ?2 OR plan IS NOT ?3)",
+            params![id, mode.as_str(), plan],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// The permission mode a project gives its new threads, if it has one.
+    pub fn project_mode(&self, project_key: &str) -> Result<Option<PermissionMode>> {
+        let mode: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT permission_mode FROM project_modes WHERE project_key = ?1",
+                [project_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(mode.as_deref().and_then(PermissionMode::parse))
+    }
+
+    /// Sets a project's mode for new threads, or with `None` removes it.
+    pub fn set_project_mode(&self, project_key: &str, mode: Option<PermissionMode>) -> Result<()> {
+        let Some(mode) = mode else {
+            let conn = self.conn();
+            conn.execute(
+                "DELETE FROM project_modes WHERE project_key = ?1",
+                [project_key],
+            )?;
+            conn.execute_batch("VACUUM")?;
+            return Ok(());
+        };
+        self.conn().execute(
+            "INSERT INTO project_modes (project_key, permission_mode) VALUES (?1, ?2)
+             ON CONFLICT (project_key) DO UPDATE SET permission_mode = excluded.permission_mode",
+            params![project_key, mode.as_str()],
+        )?;
+        Ok(())
+    }
+
     /// The agent that wrote the thread's latest message from an agent session.
     pub fn last_agent(&self, thread_id: &str) -> Result<Option<AgentKind>> {
         let agent: Option<String> = self
@@ -298,11 +363,12 @@ impl Db {
         Ok(agent.as_deref().and_then(AgentKind::parse))
     }
 
-    /// Keeps what a finished turn did, tied to the turn's user message: the
-    /// latest one in the thread. Nothing is kept if that has been deleted.
+    /// Keeps what a finished turn did, tied to the user message that opened
+    /// the turn. Nothing is kept if that has been deleted.
     pub fn insert_turn_log(
         &self,
         thread_id: &str,
+        user_message_id: &str,
         agent: AgentKind,
         model: Option<&str>,
         record: &TurnLog,
@@ -313,9 +379,15 @@ impl Db {
         self.conn().execute(
             "INSERT INTO turn_logs (thread_id, user_message_id, agent, model, record, created_at_ms)
              SELECT ?1, id, ?2, ?3, ?4, ?5 FROM messages
-             WHERE thread_id = ?1 AND role = 'user'
-             ORDER BY created_at_ms DESC, rowid DESC LIMIT 1",
-            params![thread_id, agent.as_str(), model, record, created_at_ms],
+             WHERE thread_id = ?1 AND id = ?6",
+            params![
+                thread_id,
+                agent.as_str(),
+                model,
+                record,
+                created_at_ms,
+                user_message_id
+            ],
         )?;
         Ok(())
     }
@@ -482,12 +554,39 @@ impl Db {
         self.delete_and_vacuum("DELETE FROM threads WHERE id = ?1", &[id], "thread")
     }
 
+    /// Hard-deletes a message, the record of the turn it belongs to, and the
+    /// thread's agent sessions: those still remember it, so none of them may
+    /// be resumed.
     pub fn delete_message(&self, thread_id: &str, id: &str) -> Result<()> {
-        self.delete_and_vacuum(
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        // The turn that was running when the message was written: opened at or
+        // before it, and finished at or after it.
+        tx.execute(
+            "DELETE FROM turn_logs WHERE rowid IN (
+                 SELECT log.rowid FROM turn_logs log
+                 JOIN messages opener ON opener.id = log.user_message_id
+                 JOIN messages gone ON gone.thread_id = opener.thread_id
+                 WHERE gone.id = ?1 AND gone.thread_id = ?2
+                   AND (opener.created_at_ms, opener.rowid) <= (gone.created_at_ms, gone.rowid)
+                   AND log.created_at_ms >= gone.created_at_ms
+             )",
+            params![id, thread_id],
+        )?;
+        let removed = tx.execute(
             "DELETE FROM messages WHERE id = ?1 AND thread_id = ?2",
-            &[id, thread_id],
-            "message",
-        )
+            params![id, thread_id],
+        )?;
+        if removed == 0 {
+            return Err(CoreError::NotFound("message"));
+        }
+        tx.execute(
+            "DELETE FROM agent_sessions WHERE thread_id = ?1",
+            params![thread_id],
+        )?;
+        tx.commit()?;
+        conn.execute_batch("VACUUM")?;
+        Ok(())
     }
 
     pub fn insert_device(&self, device: &DeviceRecord, token_hash: &str) -> Result<()> {
@@ -590,6 +689,12 @@ fn trusted_project_from_row(row: &Row<'_>) -> rusqlite::Result<TrustedProject> {
     })
 }
 
+fn mode_from_row(row: &Row<'_>, index: usize) -> rusqlite::Result<PermissionMode> {
+    let mode: String = row.get(index)?;
+    // One this build does not know is treated as the most careful.
+    Ok(PermissionMode::parse(&mode).unwrap_or_default())
+}
+
 fn thread_from_row(row: &Row<'_>) -> rusqlite::Result<ThreadRecord> {
     Ok(ThreadRecord {
         id: row.get(0)?,
@@ -602,6 +707,8 @@ fn thread_from_row(row: &Row<'_>) -> rusqlite::Result<ThreadRecord> {
             .get::<_, Option<String>>(6)?
             .as_deref()
             .and_then(AgentKind::parse),
+        permission_mode: mode_from_row(row, 7)?,
+        plan: row.get(8)?,
     })
 }
 
@@ -626,6 +733,8 @@ mod tests {
             updated_at_ms: 1,
             title_is_default: false,
             agent: None,
+            permission_mode: PermissionMode::Supervised,
+            plan: false,
         }
     }
 
@@ -790,13 +899,13 @@ mod tests {
             }],
             plan: vec![],
         };
-        // Without a user message there is no turn to keep it for.
-        db.insert_turn_log("t", AgentKind::Codex, None, &record, 1)
+        // Without the opening message there is no turn to keep it for.
+        db.insert_turn_log("t", "m", AgentKind::Codex, None, &record, 1)
             .unwrap();
         assert!(db.turn_logs("t").unwrap().is_empty());
 
         db.insert_message(&message("m", "t", "hi")).unwrap();
-        db.insert_turn_log("t", AgentKind::Codex, Some("gpt"), &record, 3)
+        db.insert_turn_log("t", "m", AgentKind::Codex, Some("gpt"), &record, 3)
             .unwrap();
         assert_eq!(db.turn_logs("t").unwrap()[0].user_message_id, "m");
 
