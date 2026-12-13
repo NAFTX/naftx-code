@@ -274,6 +274,7 @@ impl ViewState {
             }
             // Terminal output is not rendered by this app yet.
             ServerEvent::Ready { .. }
+            | ServerEvent::ProjectTrustChanged { .. }
             | ServerEvent::SessionOutput { .. }
             | ServerEvent::Pong
             | ServerEvent::Error { .. } => {}

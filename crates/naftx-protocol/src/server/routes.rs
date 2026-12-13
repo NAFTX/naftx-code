@@ -19,7 +19,7 @@ use naftx_core::pty::{AgentCommand, TerminalSize};
 
 use super::auth::{self, LocalOnly, Principal};
 use super::error::{Failure, blocking};
-use super::{AppState, convert, lifetime, pwa, ws};
+use super::{AppState, convert, lifetime, pwa, trust, ws};
 use crate::{
     AgentKind, AgentPrompt, AgentState, CreateThread, Device, Health, Message, PROTOCOL_VERSION,
     PairRequest, PairResponse, PairingCode, PermissionAnswer, PostMessage, SERVICE_NAME, Session,
@@ -39,6 +39,11 @@ pub(super) fn router(state: Arc<AppState>) -> Router {
         .route("/pair/exchange", post(exchange_code))
         .route("/devices", get(devices))
         .route("/devices/{device}", delete(revoke_device))
+        .route(
+            "/projects/trust",
+            get(trust::list).put(trust::grant).delete(trust::revoke),
+        )
+        .route("/projects/trust/inspect", get(trust::inspect))
         .route("/threads", get(threads).post(create_thread))
         .route("/threads/{thread}", delete(delete_thread))
         .route(

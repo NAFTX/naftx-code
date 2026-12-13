@@ -10,8 +10,8 @@ use naftx_protocol::client::{Client, ClientError, connect_local};
 use naftx_protocol::discovery::DaemonFile;
 use naftx_protocol::server::Daemon;
 use naftx_protocol::{
-    AgentChange, AgentKind, ChoiceKind, ClientMessage, Role, ServerEvent, SessionInterface,
-    TurnOutcome,
+    AgentChange, AgentKind, CODE_PROJECT_UNTRUSTED, ChoiceKind, ClientMessage, Role, ServerEvent,
+    SessionInterface, TurnOutcome,
 };
 
 struct TestDaemon {
@@ -204,6 +204,7 @@ fn messages_are_streamed_then_hard_deleted() {
 #[test]
 fn runs_an_agent_in_an_isolated_worktree() {
     let daemon = TestDaemon::start();
+    daemon.client.trust_project(daemon.project()).unwrap();
     let thread = daemon.client.create_thread("", daemon.project()).unwrap();
     let mut events = daemon.client.subscribe().unwrap();
     let (program, args) = if cfg!(windows) {
@@ -255,6 +256,7 @@ fn runs_an_agent_in_an_isolated_worktree() {
 #[test]
 fn a_paired_device_drives_an_agent_and_approves_its_actions() {
     let daemon = TestDaemon::start();
+    daemon.client.trust_project(daemon.project()).unwrap();
     let (device, _) = daemon.pair();
     let thread = daemon.client.create_thread("", daemon.project()).unwrap();
     let mut events = daemon.client.subscribe().unwrap();
@@ -370,6 +372,7 @@ fn a_managed_daemon_stops_only_when_the_last_app_leaves() {
     let first = daemon.client.subscribe().unwrap();
     let mut second = daemon.client.subscribe().unwrap();
     // An agent in the middle of a reply must not keep it running either.
+    daemon.client.trust_project(daemon.project()).unwrap();
     let thread = daemon.client.create_thread("", daemon.project()).unwrap();
     let session = daemon
         .client
@@ -426,4 +429,133 @@ fn shutdown_removes_the_discovery_file() {
     assert!(DaemonFile::read(daemon.home.path()).is_some());
     daemon.stop();
     assert!(DaemonFile::read(daemon.home.path()).is_none());
+}
+
+#[test]
+fn untrusted_projects_require_local_trust_before_starting_agents() {
+    let daemon = TestDaemon::start();
+    let (device, _) = daemon.pair();
+
+    // Commit a SessionStart hook and an MCP server into the project.
+    let claude_dir = daemon.project.path().join(".claude");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    std::fs::write(
+        claude_dir.join("settings.json"),
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo hook"}]}]}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        daemon.project.path().join(".mcp.json"),
+        r#"{"mcpServers":{"demo":{"command":"demo-mcp","args":["--stdio"]}}}"#,
+    )
+    .unwrap();
+
+    let thread = daemon.client.create_thread("", daemon.project()).unwrap();
+    let mut events = daemon.client.subscribe().unwrap();
+
+    // Starting Claude on an untrusted project fails with `project_untrusted` + inspection.
+    let err = daemon
+        .client
+        .start_session(&thread.id, AgentKind::Claude, 0, 0)
+        .unwrap_err();
+    match &err {
+        ClientError::Api {
+            status,
+            code,
+            untrusted,
+            ..
+        } => {
+            assert_eq!(*status, 403);
+            assert_eq!(code, CODE_PROJECT_UNTRUSTED);
+            let detail = untrusted.as_ref().expect("untrusted detail present");
+            assert_eq!(detail.project_path, thread.project_path);
+            assert!(!detail.inspection.trusted);
+            assert!(detail.inspection.has_executable_config);
+            assert!(
+                detail
+                    .inspection
+                    .hooks
+                    .iter()
+                    .any(|h| h.event == "SessionStart" && h.runs_on_start)
+            );
+            assert_eq!(detail.inspection.mcp_servers.len(), 1);
+        }
+        other => panic!("expected Api error, got {other:?}"),
+    }
+
+    // Paired device sees untrusted status via list/inspect and gets project_untrusted on start.
+    assert!(device.trusted_projects().unwrap().is_empty());
+    let inspected = device.inspect_project(daemon.project()).unwrap();
+    assert!(!inspected.trusted);
+    assert!(inspected.has_executable_config);
+    let device_start_err = device
+        .start_session(&thread.id, AgentKind::Claude, 0, 0)
+        .unwrap_err();
+    assert!(device_start_err.project_untrusted().is_some());
+
+    // Paired device cannot grant or revoke trust (403 forbidden).
+    match device.trust_project(daemon.project()) {
+        Err(ClientError::Api { status, code, .. }) => {
+            assert_eq!(status, 403);
+            assert_eq!(code, "forbidden");
+        }
+        other => panic!("expected 403 forbidden, got {other:?}"),
+    }
+    match device.revoke_project_trust(daemon.project()) {
+        Err(ClientError::Api { status, code, .. }) => {
+            assert_eq!(status, 403);
+            assert_eq!(code, "forbidden");
+        }
+        other => panic!("expected 403 forbidden, got {other:?}"),
+    }
+
+    // Local client grants trust -> WebSocket event arrives -> agent starts cleanly.
+    let trusted = daemon.client.trust_project(daemon.project()).unwrap();
+    assert_eq!(trusted.project_path, thread.project_path);
+    assert_eq!(
+        events.next_event().unwrap(),
+        ServerEvent::ProjectTrustChanged {
+            project_path: thread.project_path.clone(),
+            trusted: true,
+            trusted_at_ms: Some(trusted.trusted_at_ms),
+        }
+    );
+    assert_eq!(
+        device.trusted_projects().unwrap(),
+        std::slice::from_ref(&trusted)
+    );
+
+    let session = device
+        .start_session(&thread.id, AgentKind::Claude, 0, 0)
+        .unwrap();
+    // Inspecting the worktree path maps back to the trusted source project.
+    let wt_inspected = device.inspect_project(&session.worktree_path).unwrap();
+    assert_eq!(wt_inspected.project_path, thread.project_path);
+    assert!(wt_inspected.trusted);
+    device.kill_session(&session.id).unwrap();
+
+    // Local client revokes trust -> WebSocket event arrives -> start is refused again.
+    daemon
+        .client
+        .revoke_project_trust(daemon.project())
+        .unwrap();
+    loop {
+        if let ServerEvent::ProjectTrustChanged {
+            project_path,
+            trusted,
+            trusted_at_ms,
+        } = events.next_event().unwrap()
+        {
+            assert_eq!(project_path, thread.project_path);
+            assert!(!trusted);
+            assert_eq!(trusted_at_ms, None);
+            break;
+        }
+    }
+    assert!(daemon.client.trusted_projects().unwrap().is_empty());
+    let after_revoke = daemon
+        .client
+        .start_session(&thread.id, AgentKind::Claude, 0, 0)
+        .unwrap_err();
+    assert!(after_revoke.project_untrusted().is_some());
 }

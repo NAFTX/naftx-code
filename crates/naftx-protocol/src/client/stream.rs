@@ -27,6 +27,7 @@ impl EventStream {
                 status: 401,
                 code: error.code,
                 message: error.message,
+                untrusted: None,
             }),
             other => Err(ClientError::Protocol(format!("expected ready: {other:?}"))),
         }

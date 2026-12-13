@@ -163,6 +163,15 @@ pub(super) fn event(event: EngineEvent) -> Option<ServerEvent> {
             settings: settings(config),
         },
         EngineEvent::DeviceRevoked { .. } => return None,
+        EngineEvent::ProjectTrustChanged {
+            project_path,
+            trusted,
+            trusted_at_ms,
+        } => ServerEvent::ProjectTrustChanged {
+            project_path,
+            trusted,
+            trusted_at_ms,
+        },
         EngineEvent::Agent(update) => agent_update(update),
         EngineEvent::Session(SessionEvent::Started(info)) => ServerEvent::SessionStarted {
             session: session(info),
