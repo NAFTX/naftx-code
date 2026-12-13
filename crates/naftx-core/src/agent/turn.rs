@@ -8,28 +8,38 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use agent_client_protocol::Agent;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ContentBlock, MessageId, PermissionOptionKind, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionId,
-    SessionNotification, SessionUpdate, ToolCallContent, ToolCallStatus, ToolCallUpdateFields,
+    CancelNotification, ContentBlock, MessageId, PermissionOptionKind, PlanEntryPriority,
+    PlanEntryStatus, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    SelectedPermissionOutcome, SessionId, SessionNotification, SessionUpdate, ToolCallContent,
+    ToolCallLocation, ToolCallStatus, ToolCallUpdateFields,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 
+use super::controls::{ControlChange, Controls};
 use super::{
-    AgentChange, AgentEvent, AgentState, AgentUpdate, ChoiceKind, PermissionChoice,
-    PermissionPrompt, Sink, ToolActivity, ToolStatus, TurnOutcome,
+    AgentChange, AgentEvent, AgentKind, AgentSettings, AgentState, AgentUpdate, ChoiceKind,
+    PermissionChoice, PermissionPrompt, PlanEntry, PlanPriority, PlanStatus, Sink, ToolActivity,
+    ToolContent, ToolKind, ToolLocation, ToolStatus, TurnOutcome,
 };
 use crate::db::Role;
+use crate::handoff::{PlanSummary, ToolSummary, TurnRecord};
 use crate::{CoreError, Result};
 
 /// Longer replies are saved in pieces.
 const MAX_REPLY_BYTES: usize = 512 * 1024;
+/// Reasoning past this is not shown.
+const MAX_THOUGHT_BYTES: usize = 256 * 1024;
 const MAX_TITLE_CHARS: usize = 500;
 const MAX_DETAIL_CHARS: usize = 8000;
-const STOPPED_UNEXPECTEDLY: &str = "Claude stopped unexpectedly.";
+/// Each text or side of a diff a tool call shows.
+const MAX_CONTENT_CHARS: usize = 32_000;
+const MAX_CONTENT_ITEMS: usize = 20;
+const MAX_LOCATIONS: usize = 50;
 
 pub(super) struct Shared {
     inner: Mutex<Inner>,
     sink: Sink,
+    agent: AgentKind,
 }
 
 #[derive(Default)]
@@ -42,6 +52,7 @@ struct Inner {
     /// What each tool call of this turn is about to do, by tool call id.
     details: HashMap<String, String>,
     message_id: Option<MessageId>,
+    controls: Controls,
     cancelling: bool,
     stopping: bool,
 }
@@ -50,6 +61,118 @@ fn shorten(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((end, _)) => format!("{}… (shortened)", &text[..end]),
         None => text.to_owned(),
+    }
+}
+
+fn tool_kind(kind: agent_client_protocol::v1::schema::ToolKind) -> ToolKind {
+    use agent_client_protocol::v1::schema::ToolKind as Acp;
+    match kind {
+        Acp::Read => ToolKind::Read,
+        Acp::Edit => ToolKind::Edit,
+        Acp::Delete => ToolKind::Delete,
+        Acp::Move => ToolKind::Move,
+        Acp::Search => ToolKind::Search,
+        Acp::Execute => ToolKind::Execute,
+        Acp::Think => ToolKind::Think,
+        Acp::Fetch => ToolKind::Fetch,
+        Acp::SwitchMode => ToolKind::SwitchMode,
+        _ => ToolKind::Other,
+    }
+}
+
+fn locations(locations: &[ToolCallLocation]) -> Vec<ToolLocation> {
+    locations
+        .iter()
+        .take(MAX_LOCATIONS)
+        .map(|location| ToolLocation {
+            path: location.path.display().to_string(),
+            line: location.line,
+        })
+        .collect()
+}
+
+fn tool_content(content: &[ToolCallContent]) -> Vec<ToolContent> {
+    content
+        .iter()
+        .filter_map(|item| match item {
+            ToolCallContent::Content(content) => match &content.content {
+                ContentBlock::Text(text) => {
+                    Some(ToolContent::Text(shorten(&text.text, MAX_CONTENT_CHARS)))
+                }
+                _ => None,
+            },
+            ToolCallContent::Diff(diff) => Some(ToolContent::Diff {
+                path: diff.path.display().to_string(),
+                old_text: diff
+                    .old_text
+                    .as_deref()
+                    .map(|old| shorten(old, MAX_CONTENT_CHARS)),
+                new_text: shorten(&diff.new_text, MAX_CONTENT_CHARS),
+            }),
+            ToolCallContent::Terminal(terminal) => Some(ToolContent::Terminal {
+                terminal_id: terminal.terminal_id.to_string(),
+            }),
+            _ => None,
+        })
+        .take(MAX_CONTENT_ITEMS)
+        .collect()
+}
+
+/// The command a tool call runs, or else its arguments.
+fn summarize_input(input: Option<&serde_json::Value>) -> Option<String> {
+    let input = input?;
+    if let Some(command) = input.get("command").and_then(serde_json::Value::as_str) {
+        return Some(shorten(command, MAX_DETAIL_CHARS));
+    }
+    if input.as_object().is_some_and(serde_json::Map::is_empty) || input.is_null() {
+        return None;
+    }
+    let text = serde_json::to_string_pretty(input).ok()?;
+    Some(shorten(&text, MAX_DETAIL_CHARS))
+}
+
+fn plan_entry(entry: &agent_client_protocol::v1::schema::PlanEntry) -> PlanEntry {
+    PlanEntry {
+        content: shorten(&entry.content, MAX_TITLE_CHARS),
+        priority: match entry.priority {
+            PlanEntryPriority::High => PlanPriority::High,
+            PlanEntryPriority::Low => PlanPriority::Low,
+            _ => PlanPriority::Medium,
+        },
+        status: match entry.status {
+            PlanEntryStatus::InProgress => PlanStatus::InProgress,
+            PlanEntryStatus::Completed => PlanStatus::Completed,
+            _ => PlanStatus::Pending,
+        },
+    }
+}
+
+/// What a finished turn did, kept so that another session can be told.
+fn turn_record(state: &AgentState) -> TurnRecord {
+    TurnRecord {
+        tools: state
+            .tools
+            .iter()
+            .map(|tool| ToolSummary {
+                kind: tool.kind.as_str().to_owned(),
+                title: tool.title.clone(),
+                paths: tool.locations.iter().map(ToolLocation::label).collect(),
+                outcome: match tool.status {
+                    ToolStatus::Completed => "completed",
+                    ToolStatus::Failed => "failed",
+                    ToolStatus::Pending | ToolStatus::Running => "not finished",
+                }
+                .to_owned(),
+            })
+            .collect(),
+        plan: state
+            .plan
+            .iter()
+            .map(|entry| PlanSummary {
+                content: entry.content.clone(),
+                status: entry.status.as_str().to_owned(),
+            })
+            .collect(),
     }
 }
 
@@ -97,9 +220,7 @@ fn describe(fields: &ToolCallUpdateFields) -> Option<String> {
     if !changes.is_empty() {
         return Some(shorten(&changes.join("\n\n"), MAX_DETAIL_CHARS));
     }
-    let input = input.filter(|input| input.as_object().is_none_or(|map| !map.is_empty()))?;
-    let text = serde_json::to_string_pretty(input).ok()?;
-    Some(shorten(&text, MAX_DETAIL_CHARS))
+    summarize_input(input)
 }
 
 fn answer(responder: Responder<RequestPermissionResponse>, outcome: RequestPermissionOutcome) {
@@ -108,7 +229,7 @@ fn answer(responder: Responder<RequestPermissionResponse>, outcome: RequestPermi
 }
 
 impl Shared {
-    pub(super) fn new(session_id: &str, thread_id: &str, sink: Sink) -> Self {
+    pub(super) fn new(session_id: &str, thread_id: &str, agent: AgentKind, sink: Sink) -> Self {
         let state = AgentState {
             session_id: session_id.to_owned(),
             thread_id: thread_id.to_owned(),
@@ -120,6 +241,7 @@ impl Shared {
                 ..Inner::default()
             }),
             sink,
+            agent,
         }
     }
 
@@ -139,11 +261,52 @@ impl Shared {
     }
 
     fn save(&self, inner: &Inner, role: Role, body: String) {
+        let model = match role {
+            Role::Agent => inner.state.settings.model().map(str::to_owned),
+            _ => None,
+        };
         (self.sink)(AgentEvent::Message {
             thread_id: inner.state.thread_id.clone(),
             role,
             body,
+            agent: Some(self.agent),
+            model,
         });
+    }
+
+    /// Takes a change the agent confirmed, publishing it and remembering the
+    /// new choices for the thread.
+    fn change_controls(&self, inner: &mut Inner, change: ControlChange) {
+        let before = inner.controls.remembered();
+        inner.controls.apply(change);
+        if inner.controls.settings == inner.state.settings {
+            return;
+        }
+        let settings = inner.controls.settings.clone();
+        self.publish(inner, AgentChange::Settings(settings));
+        for (key, value) in inner.controls.remembered() {
+            if !before.contains(&(key.clone(), value.clone())) {
+                (self.sink)(AgentEvent::Setting {
+                    thread_id: inner.state.thread_id.clone(),
+                    agent: self.agent,
+                    key,
+                    value,
+                });
+            }
+        }
+    }
+
+    pub(super) fn apply_controls(&self, change: ControlChange) {
+        let mut inner = self.lock();
+        self.change_controls(&mut inner, change);
+    }
+
+    pub(super) fn controls(&self) -> Controls {
+        self.lock().controls.clone()
+    }
+
+    pub(super) fn settings(&self) -> AgentSettings {
+        self.lock().state.settings.clone()
     }
 
     /// Saves the reply text accumulated so far as a message.
@@ -166,8 +329,16 @@ impl Shared {
         }
     }
 
-    pub(super) fn connected(&self, connection: ConnectionTo<Agent>, session: SessionId) {
-        self.lock().link = Some((connection, session));
+    pub(super) fn connected(
+        &self,
+        connection: ConnectionTo<Agent>,
+        session: SessionId,
+        controls: Controls,
+    ) {
+        let mut inner = self.lock();
+        inner.link = Some((connection, session));
+        inner.state.settings = controls.settings.clone();
+        inner.controls = controls;
     }
 
     pub(super) fn snapshot(&self) -> AgentState {
@@ -203,20 +374,43 @@ impl Shared {
                     self.commit(&mut inner);
                 }
             }
+            SessionUpdate::AgentThoughtChunk(chunk) => {
+                let ContentBlock::Text(text) = chunk.content else {
+                    return;
+                };
+                if !text.text.is_empty() && inner.state.thought.len() < MAX_THOUGHT_BYTES {
+                    self.publish(&mut inner, AgentChange::Thought(text.text));
+                }
+            }
+            SessionUpdate::Plan(plan) => {
+                let entries = plan.entries.iter().map(plan_entry).collect();
+                self.publish(&mut inner, AgentChange::Plan(entries));
+            }
+            SessionUpdate::CurrentModeUpdate(update) => {
+                let mode = update.current_mode_id.to_string();
+                self.change_controls(&mut inner, ControlChange::Mode(mode));
+            }
+            SessionUpdate::ConfigOptionUpdate(update) => {
+                let options = ControlChange::Options(update.config_options);
+                self.change_controls(&mut inner, options);
+            }
             SessionUpdate::ToolCall(call) => {
                 self.commit(&mut inner);
                 let id = call.tool_call_id.to_string();
+                let tool = ToolActivity {
+                    status: status(call.status),
+                    kind: tool_kind(call.kind),
+                    locations: locations(&call.locations),
+                    input: summarize_input(call.raw_input.as_ref()),
+                    content: tool_content(&call.content),
+                    ..ToolActivity::new(id.clone(), shorten(&call.title, MAX_TITLE_CHARS))
+                };
                 let fields = ToolCallUpdateFields::new()
                     .raw_input(call.raw_input)
                     .content(call.content);
                 if let Some(detail) = describe(&fields) {
-                    inner.details.insert(id.clone(), detail);
+                    inner.details.insert(id, detail);
                 }
-                let tool = ToolActivity {
-                    id,
-                    title: shorten(&call.title, MAX_TITLE_CHARS),
-                    status: status(call.status),
-                };
                 self.tool_changed(&mut inner, tool);
             }
             SessionUpdate::ToolCallUpdate(update) => {
@@ -232,6 +426,18 @@ impl Shared {
                 }
                 if let Some(new) = update.fields.status {
                     tool.status = status(new);
+                }
+                if let Some(kind) = update.fields.kind {
+                    tool.kind = tool_kind(kind);
+                }
+                if let Some(new) = &update.fields.locations {
+                    tool.locations = locations(new);
+                }
+                if let Some(input) = summarize_input(update.fields.raw_input.as_ref()) {
+                    tool.input = Some(input);
+                }
+                if let Some(content) = &update.fields.content {
+                    tool.content = tool_content(content);
                 }
                 self.tool_changed(&mut inner, tool);
             }
@@ -368,18 +574,28 @@ impl Shared {
         self.commit(inner);
         self.dismiss_pending(inner);
         inner.cancelling = false;
+        let name = self.agent.name();
         let notice = match (outcome, &detail) {
             (TurnOutcome::Completed, _) => None,
             (TurnOutcome::Cancelled, _) => Some("Stopped by you.".to_owned()),
-            (TurnOutcome::LimitReached, _) => Some("Claude reached a limit and stopped.".into()),
-            (TurnOutcome::Refused, _) => Some("Claude declined to continue.".to_owned()),
+            (TurnOutcome::LimitReached, _) => Some(format!("{name} reached a limit and stopped.")),
+            (TurnOutcome::Refused, _) => Some(format!("{name} declined to continue.")),
             (TurnOutcome::Failed, Some(reason)) => {
-                Some(format!("Claude could not finish: {reason}"))
+                Some(format!("{name} could not finish: {reason}"))
             }
-            (TurnOutcome::Failed, None) => Some("Claude could not finish.".to_owned()),
+            (TurnOutcome::Failed, None) => Some(format!("{name} could not finish.")),
         };
         if let Some(notice) = notice {
             self.save(inner, Role::System, notice);
+        }
+        let record = turn_record(&inner.state);
+        if !record.is_empty() {
+            (self.sink)(AgentEvent::Turn {
+                thread_id: inner.state.thread_id.clone(),
+                agent: self.agent,
+                model: inner.state.settings.model().map(str::to_owned),
+                record,
+            });
         }
         self.publish(inner, AgentChange::TurnEnded { outcome, detail });
     }
@@ -397,14 +613,15 @@ impl Shared {
             if asked {
                 self.finish_locked(&mut inner, TurnOutcome::Cancelled, None);
             } else {
-                let reason = Some(STOPPED_UNEXPECTEDLY.to_owned());
+                let reason = Some(format!("{} stopped unexpectedly.", self.agent.name()));
                 self.finish_locked(&mut inner, TurnOutcome::Failed, reason);
             }
         } else {
             self.commit(&mut inner);
             self.dismiss_pending(&mut inner);
             if !asked {
-                self.save(&inner, Role::System, STOPPED_UNEXPECTEDLY.to_owned());
+                let notice = format!("{} stopped unexpectedly.", self.agent.name());
+                self.save(&inner, Role::System, notice);
             }
         }
         inner.link = None;

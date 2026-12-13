@@ -11,6 +11,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::agent::AgentKind;
+use crate::handoff::{StoredTurn, TurnRecord};
 use crate::{CoreError, Result};
 
 pub const FILE_NAME: &str = "naftx.db";
@@ -50,11 +51,29 @@ CREATE TABLE IF NOT EXISTS devices (
     created_at_ms INTEGER NOT NULL
 );
 ",
-    // 2: more than one agent, settings remembered per thread, and titles taken
-    // from the first message.
+    // 2: more than one agent, settings remembered per thread, titles taken
+    // from the first message, and what is needed to hand a thread to another
+    // session or agent.
     "
 ALTER TABLE agent_sessions ADD COLUMN agent TEXT NOT NULL DEFAULT 'claude';
 ALTER TABLE threads ADD COLUMN title_is_default INTEGER NOT NULL DEFAULT 0;
+-- The agent last started for the thread.
+ALTER TABLE threads ADD COLUMN agent TEXT;
+-- Who wrote an agent's message. Every earlier one was Claude's.
+ALTER TABLE messages ADD COLUMN agent TEXT;
+ALTER TABLE messages ADD COLUMN model TEXT;
+UPDATE messages SET agent = 'claude' WHERE role = 'agent';
+-- What each finished turn did with tools, and its plan. Removed with the
+-- user message that started the turn.
+CREATE TABLE turns (
+    thread_id       TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    user_message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    agent           TEXT NOT NULL,
+    model           TEXT,
+    record          TEXT NOT NULL,
+    created_at_ms   INTEGER NOT NULL
+);
+CREATE INDEX turns_by_thread ON turns(thread_id, created_at_ms);
 -- The permission mode and options (such as the model) last chosen for a
 -- thread's agent.
 CREATE TABLE thread_settings (
@@ -97,6 +116,8 @@ pub struct ThreadRecord {
     /// The title is a placeholder, to be replaced by one taken from the first
     /// message.
     pub title_is_default: bool,
+    /// The agent last started for the thread.
+    pub agent: Option<AgentKind>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +152,10 @@ pub struct MessageRecord {
     pub role: Role,
     pub body: String,
     pub created_at_ms: i64,
+    /// The agent that wrote it, for messages from an agent session.
+    pub agent: Option<AgentKind>,
+    /// The model behind an agent's reply, where the agent names it.
+    pub model: Option<String>,
 }
 
 /// A paired remote device. Only the hash of its session token is stored.
@@ -174,15 +199,16 @@ impl Db {
     pub fn insert_thread(&self, thread: &ThreadRecord) -> Result<()> {
         self.conn().execute(
             "INSERT INTO threads
-               (id, title, project_path, created_at_ms, updated_at_ms, title_is_default)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+               (id, title, project_path, created_at_ms, updated_at_ms, title_is_default, agent)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 thread.id,
                 thread.title,
                 thread.project_path,
                 thread.created_at_ms,
                 thread.updated_at_ms,
-                thread.title_is_default
+                thread.title_is_default,
+                thread.agent.map(AgentKind::as_str)
             ],
         )?;
         Ok(())
@@ -192,7 +218,7 @@ impl Db {
     pub fn threads(&self) -> Result<Vec<ThreadRecord>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id, title, project_path, created_at_ms, updated_at_ms, title_is_default
+            "SELECT id, title, project_path, created_at_ms, updated_at_ms, title_is_default, agent
              FROM threads ORDER BY updated_at_ms DESC, rowid DESC",
         )?;
         let rows = stmt.query_map([], thread_from_row)?;
@@ -202,7 +228,7 @@ impl Db {
     pub fn thread(&self, id: &str) -> Result<ThreadRecord> {
         self.conn()
             .query_row(
-                "SELECT id, title, project_path, created_at_ms, updated_at_ms, title_is_default
+                "SELECT id, title, project_path, created_at_ms, updated_at_ms, title_is_default, agent
                  FROM threads WHERE id = ?1",
                 [id],
                 thread_from_row,
@@ -234,6 +260,74 @@ impl Db {
         Ok(changed > 0)
     }
 
+    /// Records which agent the thread runs now. Returns whether it changed.
+    pub fn set_thread_agent(&self, id: &str, agent: AgentKind) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE threads SET agent = ?2 WHERE id = ?1 AND agent IS NOT ?2",
+            params![id, agent.as_str()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// The agent that wrote the thread's latest message from an agent session.
+    pub fn last_agent(&self, thread_id: &str) -> Result<Option<AgentKind>> {
+        let agent: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT agent FROM messages WHERE thread_id = ?1 AND agent IS NOT NULL
+                 ORDER BY created_at_ms DESC, rowid DESC LIMIT 1",
+                [thread_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(agent.as_deref().and_then(AgentKind::parse))
+    }
+
+    /// Keeps what a finished turn did, tied to the turn's user message: the
+    /// latest one in the thread. Nothing is kept if that has been deleted.
+    pub fn insert_turn(
+        &self,
+        thread_id: &str,
+        agent: AgentKind,
+        model: Option<&str>,
+        record: &TurnRecord,
+        created_at_ms: i64,
+    ) -> Result<()> {
+        let record = serde_json::to_string(record)
+            .map_err(|err| CoreError::Invalid(format!("turn record: {err}")))?;
+        self.conn().execute(
+            "INSERT INTO turns (thread_id, user_message_id, agent, model, record, created_at_ms)
+             SELECT ?1, id, ?2, ?3, ?4, ?5 FROM messages
+             WHERE thread_id = ?1 AND role = 'user'
+             ORDER BY created_at_ms DESC, rowid DESC LIMIT 1",
+            params![thread_id, agent.as_str(), model, record, created_at_ms],
+        )?;
+        Ok(())
+    }
+
+    /// The kept turn records of a thread, oldest first. Unreadable ones are
+    /// skipped.
+    pub fn turns(&self, thread_id: &str) -> Result<Vec<StoredTurn>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT user_message_id, record FROM turns
+             WHERE thread_id = ?1 ORDER BY created_at_ms, rowid",
+        )?;
+        let rows = stmt.query_map([thread_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let rows: Vec<_> = rows.collect::<rusqlite::Result<_>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(user_message_id, record)| {
+                Some(StoredTurn {
+                    user_message_id,
+                    record: serde_json::from_str(&record).ok()?,
+                })
+            })
+            .collect())
+    }
+
     pub fn insert_message(&self, message: &MessageRecord) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -245,14 +339,16 @@ impl Db {
             return Err(CoreError::NotFound("thread"));
         }
         tx.execute(
-            "INSERT INTO messages (id, thread_id, role, body, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO messages (id, thread_id, role, body, created_at_ms, agent, model)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 message.id,
                 message.thread_id,
                 message.role.as_str(),
                 message.body,
-                message.created_at_ms
+                message.created_at_ms,
+                message.agent.map(AgentKind::as_str),
+                message.model
             ],
         )?;
         tx.commit()?;
@@ -346,7 +442,7 @@ impl Db {
     pub fn messages(&self, thread_id: &str) -> Result<Vec<MessageRecord>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id, thread_id, role, body, created_at_ms
+            "SELECT id, thread_id, role, body, created_at_ms, agent, model
              FROM messages WHERE thread_id = ?1 ORDER BY created_at_ms, rowid",
         )?;
         let rows = stmt.query_map([thread_id], |row| {
@@ -356,6 +452,11 @@ impl Db {
                 role: Role::parse(&row.get::<_, String>(2)?),
                 body: row.get(3)?,
                 created_at_ms: row.get(4)?,
+                agent: row
+                    .get::<_, Option<String>>(5)?
+                    .as_deref()
+                    .and_then(AgentKind::parse),
+                model: row.get(6)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -424,6 +525,10 @@ fn thread_from_row(row: &Row<'_>) -> rusqlite::Result<ThreadRecord> {
         created_at_ms: row.get(3)?,
         updated_at_ms: row.get(4)?,
         title_is_default: row.get(5)?,
+        agent: row
+            .get::<_, Option<String>>(6)?
+            .as_deref()
+            .and_then(AgentKind::parse),
     })
 }
 
@@ -447,6 +552,7 @@ mod tests {
             created_at_ms: 1,
             updated_at_ms: 1,
             title_is_default: false,
+            agent: None,
         }
     }
 
@@ -457,6 +563,8 @@ mod tests {
             role: Role::User,
             body: body.into(),
             created_at_ms: 2,
+            agent: None,
+            model: None,
         }
     }
 
@@ -525,6 +633,7 @@ mod tests {
             conn.execute_batch(
                 "PRAGMA user_version = 1;
                  INSERT INTO threads VALUES ('t', 'old', '/p', 1, 1);
+                 INSERT INTO messages VALUES ('m', 't', 'agent', 'hi', 2);
                  INSERT INTO agent_sessions VALUES ('t', 'old-session');",
             )
             .unwrap();
@@ -541,6 +650,8 @@ mod tests {
             [(AgentKind::Claude, "old-session".to_owned())]
         );
         assert!(!db.thread("t").unwrap().title_is_default);
+        assert_eq!(db.messages("t").unwrap()[0].agent, Some(AgentKind::Claude));
+        assert_eq!(db.last_agent("t").unwrap(), Some(AgentKind::Claude));
         drop(db);
         // Opening again applies nothing twice.
         Db::open(&path).unwrap();
@@ -590,6 +701,35 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn turn_records_go_with_the_message_that_started_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join(FILE_NAME)).unwrap();
+        db.insert_thread(&thread("t", "t")).unwrap();
+        let record = TurnRecord {
+            tools: vec![crate::handoff::ToolSummary {
+                kind: "edit".into(),
+                title: "NAFTX-TOOL-CANARY".into(),
+                paths: vec![],
+                outcome: "completed".into(),
+            }],
+            plan: vec![],
+        };
+        // Without a user message there is no turn to keep it for.
+        db.insert_turn("t", AgentKind::Codex, None, &record, 1)
+            .unwrap();
+        assert!(db.turns("t").unwrap().is_empty());
+
+        db.insert_message(&message("m", "t", "hi")).unwrap();
+        db.insert_turn("t", AgentKind::Codex, Some("gpt"), &record, 3)
+            .unwrap();
+        assert_eq!(db.turns("t").unwrap()[0].user_message_id, "m");
+
+        db.delete_message("t", "m").unwrap();
+        assert!(db.turns("t").unwrap().is_empty());
+        assert!(!on_disk(dir.path(), "NAFTX-TOOL-CANARY"));
     }
 
     #[test]

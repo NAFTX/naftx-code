@@ -14,6 +14,7 @@ use axum::middleware::map_response;
 use axum::response::Response;
 use axum::routing::{any, delete, get, post, put};
 use axum::{Json, Router};
+use naftx_core::agent;
 use naftx_core::db::Role;
 use naftx_core::pty::{AgentCommand, TerminalSize};
 
@@ -242,24 +243,23 @@ async fn start_session(
     Path(thread_id): Path<String>,
     Json(request): Json<StartSession>,
 ) -> Reply<Session> {
-    let command = match request.agent {
-        AgentKind::Claude => {
-            let info = blocking(&state, move |engine| engine.start_agent(&thread_id)).await?;
-            return Ok(Json(convert::session(info)));
-        }
-        AgentKind::Codex => AgentCommand::new("codex", []),
+    let agent = match request.agent {
+        AgentKind::Claude => agent::AgentKind::Claude,
+        AgentKind::Codex => agent::AgentKind::Codex,
         AgentKind::Custom { program, args } => {
             if principal != Principal::Local {
                 return Err(Failure::forbidden());
             }
-            AgentCommand::new(program, args)
+            let command = AgentCommand::new(program, args);
+            let size = TerminalSize::clamped(request.rows, request.cols);
+            let info = blocking(&state, move |engine| {
+                engine.start_session(&thread_id, &command, size)
+            })
+            .await?;
+            return Ok(Json(convert::session(info)));
         }
     };
-    let size = TerminalSize::clamped(request.rows, request.cols);
-    let info = blocking(&state, move |engine| {
-        engine.start_session(&thread_id, &command, size)
-    })
-    .await?;
+    let info = blocking(&state, move |engine| engine.start_agent(&thread_id, agent)).await?;
     Ok(Json(convert::session(info)))
 }
 

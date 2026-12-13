@@ -103,7 +103,7 @@ pub(super) fn agent_state(state: agent::AgentState) -> AgentState {
     }
 }
 
-fn agent_update(update: AgentUpdate) -> ServerEvent {
+fn agent_update(update: AgentUpdate) -> Option<ServerEvent> {
     let change = match update.change {
         agent::AgentChange::TurnStarted => AgentChange::TurnStarted,
         agent::AgentChange::Text(text) => AgentChange::Text { text },
@@ -127,13 +127,16 @@ fn agent_update(update: AgentUpdate) -> ServerEvent {
             },
             detail,
         },
+        agent::AgentChange::Thought(_)
+        | agent::AgentChange::Plan(_)
+        | agent::AgentChange::Settings(_) => return None,
     };
-    ServerEvent::Agent {
+    Some(ServerEvent::Agent {
         session_id: update.session_id,
         thread_id: update.thread_id,
         seq: update.seq,
         change,
-    }
+    })
 }
 
 pub(super) fn settings(config: Config) -> Settings {
@@ -166,7 +169,7 @@ pub(super) fn event(event: EngineEvent) -> Option<ServerEvent> {
             settings: settings(config),
         },
         EngineEvent::DeviceRevoked { .. } => return None,
-        EngineEvent::Agent(update) => agent_update(update),
+        EngineEvent::Agent(update) => return agent_update(update),
         EngineEvent::Session(SessionEvent::Started(info)) => ServerEvent::SessionStarted {
             session: session(info),
         },

@@ -13,12 +13,13 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::agent::{
-    AgentBackend, AgentEvent, AgentKind, AgentManager, AgentState, AgentUpdate, ClaudeBackend,
+    AgentBackend, AgentEvent, AgentKind, AgentManager, AgentSettings, AgentState, AgentUpdate,
+    BundledAdapters, StartPlan,
 };
 use crate::config::{self, Config};
 use crate::db::{self, Db, DeviceRecord, MessageRecord, Role, ThreadRecord};
 use crate::pty::{AgentCommand, SessionEvent, SessionInfo, SessionManager, TerminalSize};
-use crate::{CoreError, Result, fsutil, telemetry, worktree};
+use crate::{CoreError, Result, fsutil, handoff, telemetry, worktree};
 
 const EVENT_CAPACITY: usize = 1024;
 const MAX_TITLE_BYTES: usize = 512;
@@ -84,6 +85,8 @@ fn message_record(thread_id: &str, role: Role, body: &str) -> MessageRecord {
         role,
         body: body.to_owned(),
         created_at_ms: now_ms(),
+        agent: None,
+        model: None,
     }
 }
 
@@ -96,8 +99,14 @@ fn relay(db: &Db, events: &broadcast::Sender<EngineEvent>, event: AgentEvent) {
             thread_id,
             role,
             body,
+            agent,
+            model,
         } => {
-            let message = message_record(&thread_id, role, &body);
+            let message = MessageRecord {
+                agent,
+                model,
+                ..message_record(&thread_id, role, &body)
+            };
             match db.insert_message(&message) {
                 Ok(()) => EngineEvent::MessageAdded(message),
                 // The thread was deleted while the agent was still talking.
@@ -107,6 +116,28 @@ fn relay(db: &Db, events: &broadcast::Sender<EngineEvent>, event: AgentEvent) {
                     return;
                 }
             }
+        }
+        AgentEvent::Turn {
+            thread_id,
+            agent,
+            model,
+            record,
+        } => {
+            let kept = db.insert_turn(&thread_id, agent, model.as_deref(), &record, now_ms());
+            if let Err(err) = kept {
+                eprintln!("naftxd: could not keep a turn record: {err}");
+            }
+            return;
+        }
+        AgentEvent::Setting {
+            thread_id,
+            agent,
+            key,
+            value,
+        } => {
+            // Fails harmlessly once the thread is gone.
+            let _ = db.set_thread_setting(&thread_id, agent, &key, &value);
+            return;
         }
     };
     // Sending fails only when nobody is subscribed.
@@ -136,7 +167,7 @@ fn require_text(field: &str, value: &str, max: usize) -> Result<()> {
 impl Engine {
     /// Opens (or initializes) the state stored under `home`.
     pub fn open(home: &Path) -> Result<Self> {
-        Self::open_with(home, Arc::new(ClaudeBackend))
+        Self::open_with(home, Arc::new(BundledAdapters))
     }
 
     /// Like [`Engine::open`], reaching agents through `backend`.
@@ -245,6 +276,7 @@ impl Engine {
             created_at_ms: now,
             updated_at_ms: now,
             title_is_default,
+            agent: None,
         };
         self.db.insert_thread(&thread)?;
         self.emit(EngineEvent::ThreadCreated(thread.clone()));
@@ -294,10 +326,7 @@ impl Engine {
         let agent_history_retained = !history.is_empty()
             && self
                 .agents
-                .delete_history(
-                    &self.home,
-                    &history.into_iter().map(|(_, id)| id).collect::<Vec<_>>(),
-                )
+                .delete_history(&self.home, &history)
                 .inspect_err(|err| eprintln!("naftxd: agent history was kept: {err}"))
                 .is_err();
         self.db.delete_thread(id)?;
@@ -369,13 +398,43 @@ impl Engine {
         &self.sessions
     }
 
-    /// Starts Claude in the thread's isolated worktree, or returns the session
-    /// it already has. Blocks until it is ready for a prompt.
-    pub fn start_agent(&self, thread_id: &str) -> Result<SessionInfo> {
+    /// Starts an agent in the thread's isolated worktree, or returns the
+    /// session it already has. Blocks until it is ready for a prompt.
+    ///
+    /// A running agent of another kind is stopped first: the thread moves to
+    /// the new one. The agent continues its own record of the conversation
+    /// when it can and nobody else has spoken in the thread since; otherwise
+    /// it is given the thread's history with its first prompt.
+    pub fn start_agent(&self, thread_id: &str, agent: AgentKind) -> Result<SessionInfo> {
         let lock = self.thread_lock(thread_id);
         let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         let (thread_id, worktree) = self.worktree_for(thread_id)?;
-        self.agents.start(&thread_id, &worktree)
+        if let Some((running, info)) = self.agents.running(&thread_id)
+            && running == agent
+        {
+            return Ok(info);
+        }
+
+        let up_to_date = self
+            .db
+            .last_agent(&thread_id)?
+            .is_none_or(|last| last == agent);
+        let resume = self
+            .db
+            .latest_agent_session(&thread_id, agent)?
+            .filter(|_| up_to_date);
+        let messages = self.db.messages(&thread_id)?;
+        let handoff = handoff::build(agent, &messages, &self.db.turns(&thread_id)?);
+        let plan = StartPlan {
+            resume,
+            settings: self.db.thread_settings(&thread_id, agent)?,
+            handoff,
+        };
+        let info = self.agents.start(&thread_id, agent, &worktree, plan)?;
+        if self.db.set_thread_agent(&thread_id, agent)? {
+            self.emit(EngineEvent::ThreadUpdated(self.db.thread(&thread_id)?));
+        }
+        Ok(info)
     }
 
     /// Every running session, terminal and agent alike.
@@ -397,12 +456,37 @@ impl Engine {
     /// Saves a message from the user and sends it to the agent.
     pub fn prompt_agent(&self, session_id: &str, text: &str) -> Result<MessageRecord> {
         require_text("message", text, MAX_BODY_BYTES)?;
-        let (thread_id, agent_session_id) = self.agents.identify(session_id)?;
-        self.agents.prompt(session_id, text, || {
+        let (thread_id, agent, agent_session_id) = self.agents.identify(session_id)?;
+        self.agents.prompt(session_id, text, |handoff_note| {
             self.db
-                .add_agent_session(&thread_id, AgentKind::Claude, &agent_session_id)?;
+                .add_agent_session(&thread_id, agent, &agent_session_id)?;
+            if let Some(note) = handoff_note {
+                let message = MessageRecord {
+                    agent: Some(agent),
+                    ..message_record(&thread_id, Role::System, note)
+                };
+                self.db.insert_message(&message)?;
+                self.emit(EngineEvent::MessageAdded(message));
+            }
             self.add_message(&thread_id, Role::User, text)
         })
+    }
+
+    /// Switches an agent session to one of the modes its agent offers. The
+    /// thread keeps the choice for later sessions.
+    pub fn set_agent_mode(&self, session_id: &str, mode: &str) -> Result<AgentSettings> {
+        self.agents.set_mode(session_id, mode)
+    }
+
+    /// Chooses a value for one of the agent's options, such as its model. The
+    /// thread keeps the choice for later sessions.
+    pub fn set_agent_option(
+        &self,
+        session_id: &str,
+        option: &str,
+        value: &str,
+    ) -> Result<AgentSettings> {
+        self.agents.set_option(session_id, option, value)
     }
 
     pub fn agent_state(&self, session_id: &str) -> Result<AgentState> {
