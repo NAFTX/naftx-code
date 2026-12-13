@@ -137,7 +137,7 @@ async fn require_supervised(
     }
 }
 
-/// Puts back what the thread last chose, where the agent still offers it.
+/// Puts the thread's mode and options in place, where the agent offers them.
 /// A choice the agent refuses is left out: the session stays supervised.
 async fn restore(
     connection: &ConnectionTo<Agent>,
@@ -170,6 +170,34 @@ async fn restore(
             ),
         }
     }
+}
+
+/// Makes sure the session ended up in the thread's mode, or else in the one
+/// that asks: restoring an option must not have moved it elsewhere.
+async fn check_mode(
+    connection: &ConnectionTo<Agent>,
+    agent: AgentKind,
+    session: &SessionId,
+    controls: &mut Controls,
+    settings: &[(String, String)],
+) -> Result<(), String> {
+    let wanted = settings
+        .iter()
+        .find(|(key, value)| key == MODE_KEY && controls.has_mode(value))
+        .map(|(_, value)| value.clone())
+        .or_else(|| controls.supervised().map(str::to_owned));
+    if controls.settings.mode == wanted {
+        return Ok(());
+    }
+    if let Some(wanted) = &wanted
+        && let Ok(change) = request_mode(connection, session, controls, wanted).await
+    {
+        controls.apply(change);
+    }
+    if controls.settings.mode == wanted {
+        return Ok(());
+    }
+    require_supervised(connection, agent, session, controls).await
 }
 
 struct OpenSession {
@@ -255,6 +283,7 @@ async fn open_session(
     let mut controls = Controls::new(modes.as_ref(), options.as_deref());
     require_supervised(connection, agent, &id, &mut controls).await?;
     restore(connection, agent, &id, &mut controls, &resume.settings).await;
+    check_mode(connection, agent, &id, &mut controls, &resume.settings).await?;
     Ok(OpenSession {
         id,
         controls,
@@ -311,7 +340,19 @@ async fn change_setting(
         (None, None) => return Ok(()),
     };
     let change = request.map_err(|err| CoreError::Agent(explain(agent, &err)))?;
+    // An agent may answer that it is in another mode than the one asked for.
+    let ignored = mode.is_some_and(|mode| {
+        let mut confirmed = controls.clone();
+        confirmed.apply(change.clone());
+        confirmed.settings.mode.as_deref() != Some(mode)
+    });
     shared.apply_controls(change);
+    if ignored {
+        return Err(CoreError::Agent(format!(
+            "{} did not change its mode",
+            agent.name()
+        )));
+    }
     Ok(())
 }
 

@@ -166,6 +166,8 @@ mod tests {
             updated_at_ms: 1,
             title_is_default: false,
             agent: None,
+            permission_mode: Default::default(),
+            plan: false,
         })
         .unwrap();
         assert_eq!(db.next_turn("t").unwrap(), 1);

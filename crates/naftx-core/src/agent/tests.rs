@@ -8,8 +8,8 @@ use tokio::sync::broadcast::error::TryRecvError;
 
 use super::fake::{Behaviour, FakeAgent};
 use super::{
-    AgentChange, AgentKind, AgentState, ModePreset, PlanStatus, ToolContent, ToolKind, ToolStatus,
-    TurnOutcome,
+    AgentChange, AgentKind, AgentState, ModePreset, PermissionMode, PlanStatus, ToolContent,
+    ToolKind, ToolStatus, TurnOutcome,
 };
 use crate::daemon::{Engine, EngineEvent};
 use crate::db::Role;
@@ -34,6 +34,9 @@ fn fixture(behaviour: Behaviour) -> Fixture {
     let agent = FakeAgent::new(behaviour);
     let engine = Engine::open_with(home.path(), Arc::new(agent.clone())).unwrap();
     engine.trust_project(project.path()).unwrap();
+    engine
+        .set_default_permission_mode(PermissionMode::Supervised)
+        .unwrap();
     let events = engine.subscribe();
     let thread = engine.create_thread("t", project.path()).unwrap().id;
     Fixture {
@@ -386,6 +389,244 @@ fn modes_and_models_change_mid_thread_and_are_remembered() {
     let settings = f.engine.agent_state(&session).unwrap().settings;
     assert_eq!(settings.mode.as_deref(), Some("plan"));
     assert_eq!(settings.model(), Some("large"));
+}
+
+impl Fixture {
+    fn thread_mode(&self) -> (PermissionMode, bool) {
+        let thread = self.engine.thread(&self.thread).unwrap();
+        (thread.permission_mode, thread.plan)
+    }
+
+    fn session_mode(&self, session: &str) -> String {
+        let settings = self.engine.agent_state(session).unwrap().settings;
+        settings.mode.unwrap()
+    }
+
+    /// Every mode the agent was asked for, however it offers them.
+    fn modes_asked(&self) -> Vec<String> {
+        let by_option = self.agent.received("session/set_config_option");
+        let by_option = by_option
+            .iter()
+            .filter(|params| params["configId"] == "mode")
+            .map(|params| &params["value"]);
+        let older = self.agent.received("session/set_mode");
+        let older = older.iter().map(|params| &params["modeId"]);
+        by_option
+            .chain(older)
+            .map(|mode| mode.as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// Waits until the agent has been asked for this many modes.
+    fn asked(&self, count: usize) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let asked = self.modes_asked();
+            if asked.len() >= count {
+                return asked;
+            }
+            assert!(Instant::now() < deadline, "only asked for {asked:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn notes(&self) -> Vec<String> {
+        self.transcript()
+            .into_iter()
+            .filter(|(role, _)| *role == Role::System)
+            .map(|(_, body)| body)
+            .collect()
+    }
+}
+
+#[test]
+fn new_threads_take_the_project_default_or_else_the_global_one() {
+    let f = fixture(Behaviour::Normal);
+    let project = std::path::PathBuf::from(f.engine.thread(&f.thread).unwrap().project_path);
+    let new_mode = || {
+        let thread = f.engine.create_thread("n", &project).unwrap();
+        thread.permission_mode
+    };
+    f.engine
+        .set_default_permission_mode(PermissionMode::FullAccess)
+        .unwrap();
+    assert_eq!(new_mode(), PermissionMode::FullAccess);
+
+    let set = f
+        .engine
+        .set_project_permission_mode(&project, Some(PermissionMode::AutoAcceptEdits))
+        .unwrap();
+    assert_eq!(set.effective, PermissionMode::AutoAcceptEdits);
+    assert_eq!(new_mode(), PermissionMode::AutoAcceptEdits);
+    // Threads that exist keep their own.
+    assert_eq!(f.thread_mode(), (PermissionMode::Supervised, false));
+
+    let cleared = f
+        .engine
+        .set_project_permission_mode(&project, None)
+        .unwrap();
+    assert_eq!(cleared.permission_mode, None);
+    assert_eq!(cleared.effective, PermissionMode::FullAccess);
+    assert_eq!(new_mode(), PermissionMode::FullAccess);
+}
+
+#[test]
+fn a_chosen_mode_survives_restarts_and_moves_between_agents() {
+    let mut f = fixture(Behaviour::Normal);
+    let session = f.start();
+    f.engine
+        .set_agent_mode(&session, "bypassPermissions")
+        .unwrap();
+    assert_eq!(f.thread_mode(), (PermissionMode::FullAccess, false));
+    f.engine.stop_session(&session).unwrap();
+    let session = f.start();
+    assert_eq!(f.session_mode(&session), "bypassPermissions");
+
+    let codex = f.start_as(AgentKind::Codex);
+    assert_eq!(f.session_mode(&codex), "full-access");
+
+    // Chosen for the thread, a running agent follows.
+    let thread = f
+        .engine
+        .set_thread_mode(&f.thread, Some(PermissionMode::AutoAcceptEdits), None)
+        .unwrap();
+    assert_eq!(thread.permission_mode, PermissionMode::AutoAcceptEdits);
+    assert_eq!(f.session_mode(&codex), "auto");
+    assert_eq!(f.turn(&codex, "hi"), TurnOutcome::Completed);
+    let claude = f.start();
+    assert_eq!(f.session_mode(&claude), "acceptEdits");
+}
+
+#[test]
+fn a_mode_the_agent_does_not_offer_falls_back_to_asking() {
+    let f = fixture(Behaviour::NoFullAccess);
+    f.engine
+        .set_thread_mode(&f.thread, Some(PermissionMode::FullAccess), None)
+        .unwrap();
+    let session = f.start();
+    assert_eq!(f.session_mode(&session), "default");
+    // The choice is the thread's still.
+    assert_eq!(f.thread_mode(), (PermissionMode::FullAccess, false));
+}
+
+#[test]
+fn an_agent_cannot_raise_its_own_mode() {
+    for (agent, asking) in [
+        (AgentKind::Claude, "default"),
+        (AgentKind::Codex, "read-only"),
+    ] {
+        let mut f = fixture(Behaviour::Normal);
+        let session = f.start_as(agent);
+        assert_eq!(f.turn(&session, "escalate"), TurnOutcome::Completed);
+        assert_eq!(f.session_mode(&session), asking);
+        assert_eq!(f.asked(2), [asking, asking]);
+        assert_eq!(f.thread_mode(), (PermissionMode::Supervised, false));
+        // Claude reports the move twice; it is noted once.
+        let notes = f.notes();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].starts_with("The agent tried to switch to "),
+            "{notes:?}"
+        );
+
+        f.engine.stop_session(&session).unwrap();
+        let session = f.start_as(agent);
+        assert_eq!(f.session_mode(&session), asking);
+    }
+}
+
+#[test]
+fn a_mode_that_comes_back_with_an_option_is_undone() {
+    let f = fixture(Behaviour::EscalatesWithModel);
+    let session = f.start();
+    let settings = f
+        .engine
+        .set_agent_option(&session, "model", "large")
+        .unwrap();
+    assert_eq!(settings.mode.as_deref(), Some("default"));
+    assert_eq!(settings.model(), Some("large"));
+    assert_eq!(f.asked(2), ["default", "default"]);
+    assert_eq!(f.thread_mode(), (PermissionMode::Supervised, false));
+    // Nor does restoring that option leave the next session raised.
+    f.engine.stop_session(&session).unwrap();
+    let session = f.start();
+    assert_eq!(f.session_mode(&session), "default");
+}
+
+#[test]
+fn an_agent_that_will_not_leave_the_mode_is_stopped() {
+    let mut f = fixture(Behaviour::Clings);
+    let session = f.start();
+    f.engine.prompt_agent(&session, "escalate").unwrap();
+    f.wait_for(|event| match event {
+        EngineEvent::Session(SessionEvent::Exited { .. }) => Some(()),
+        _ => None,
+    });
+    assert!(f.engine.list_sessions().is_empty());
+    let notes = f.notes();
+    assert!(
+        notes.iter().any(|note| note.contains("so it was stopped")),
+        "{notes:?}"
+    );
+    assert_eq!(f.thread_mode(), (PermissionMode::Supervised, false));
+}
+
+#[test]
+fn planning_leaves_the_permission_mode_alone() {
+    let f = fixture(Behaviour::Normal);
+    f.engine
+        .set_thread_mode(&f.thread, Some(PermissionMode::AutoAcceptEdits), Some(true))
+        .unwrap();
+    let session = f.start();
+    assert_eq!(f.session_mode(&session), "plan");
+
+    f.engine
+        .set_thread_mode(&f.thread, None, Some(false))
+        .unwrap();
+    assert_eq!(f.session_mode(&session), "acceptEdits");
+    assert_eq!(f.thread_mode(), (PermissionMode::AutoAcceptEdits, false));
+
+    f.engine.set_agent_mode(&session, "plan").unwrap();
+    assert_eq!(f.thread_mode(), (PermissionMode::AutoAcceptEdits, true));
+}
+
+#[test]
+fn approving_a_plan_returns_to_the_thread_mode() {
+    for (mode, picked, ends_in) in [
+        (PermissionMode::AutoAcceptEdits, "default", "acceptEdits"),
+        (PermissionMode::Supervised, "acceptEdits", "default"),
+    ] {
+        let mut f = fixture(Behaviour::Normal);
+        f.engine
+            .set_thread_mode(&f.thread, Some(mode), Some(true))
+            .unwrap();
+        let session = f.start();
+        f.engine.prompt_agent(&session, "plan-exit").unwrap();
+        let state = f.state_when(&session, |state| !state.permissions.is_empty());
+        f.engine
+            .respond_permission(&session, &state.permissions[0].id, picked)
+            .unwrap();
+        assert_eq!(f.turn_end(), TurnOutcome::Completed);
+        f.state_when(&session, |state| {
+            state.settings.mode.as_deref() == Some(ends_in)
+        });
+        assert_eq!(f.asked(3).last().unwrap(), ends_in);
+        assert_eq!(f.thread_mode(), (mode, false));
+        assert!(f.notes().is_empty(), "{:?}", f.notes());
+    }
+}
+
+#[test]
+fn an_agent_cannot_leave_planning_for_more_than_asking_unasked() {
+    let mut f = fixture(Behaviour::Normal);
+    f.engine
+        .set_thread_mode(&f.thread, Some(PermissionMode::Supervised), Some(true))
+        .unwrap();
+    let session = f.start();
+    assert_eq!(f.turn(&session, "escalate"), TurnOutcome::Completed);
+    assert_eq!(f.session_mode(&session), "plan");
+    assert_eq!(f.asked(3).last().unwrap(), "plan");
+    assert_eq!(f.thread_mode(), (PermissionMode::Supervised, true));
 }
 
 #[test]

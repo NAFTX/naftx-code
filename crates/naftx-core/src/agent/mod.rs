@@ -8,6 +8,7 @@ mod controls;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;
 mod kind;
+mod modes;
 mod process;
 mod state;
 mod turn;
@@ -20,7 +21,10 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
+pub(crate) use controls::MODE_KEY;
 pub use kind::AgentKind;
+pub(crate) use modes::PLAN_MODE;
+pub use modes::PermissionMode;
 pub use process::{
     ADAPTER_ENV, AgentBackend, AgentConnection, AgentProcess, BundledAdapters, CODEX_ADAPTER_ENV,
 };
@@ -66,7 +70,12 @@ pub enum AgentEvent {
         model: Option<String>,
         record: TurnRecord,
     },
-    /// A mode or option of the thread's agent to remember.
+    /// A person approved the agent's plan, so it has stopped planning.
+    PlanEnded {
+        thread_id: String,
+    },
+    /// An option of the thread's agent to remember. Modes are not reported
+    /// here: only a client's choice of one is kept.
     Setting {
         thread_id: String,
         agent: AgentKind,
@@ -83,8 +92,11 @@ type Registry = Arc<Mutex<HashMap<String, Arc<Session>>>>;
 pub struct StartPlan {
     /// The agent's own id of the thread's last conversation with it.
     pub resume: Option<String>,
-    /// Remembered settings, by key.
+    /// Remembered settings, by key: the mode to start in, then options.
     pub settings: Vec<(String, String)>,
+    /// The thread's permission mode by the agent's id, to return to once it
+    /// stops planning.
+    pub permission_mode_id: String,
     /// Sent ahead of the first prompt unless the conversation is continued.
     pub handoff: Option<Handoff>,
 }
@@ -286,9 +298,20 @@ impl AgentManager {
         }
     }
 
-    /// Switches the session to one of the modes its agent offers.
+    /// Switches the session to one of the modes its agent offers, because a
+    /// client asked. No other change of mode may give the agent more reach.
     pub fn set_mode(&self, id: &str, mode: &str) -> Result<AgentSettings> {
-        self.setting(id, |reply| Command::SetMode(mode.to_owned(), reply))
+        let shared = self.session(id)?.shared.clone();
+        shared.expect_mode(mode);
+        let result = self.setting(id, |reply| Command::SetMode(mode.to_owned(), reply));
+        shared.mode_settled(mode);
+        result
+    }
+
+    /// Records the thread's permission mode, to return to after planning.
+    pub fn set_permission_mode_id(&self, id: &str, mode: &str) -> Result<()> {
+        self.session(id)?.shared.set_permission_mode_id(mode);
+        Ok(())
     }
 
     /// Chooses a value for one of the agent's options, such as its model.
@@ -418,8 +441,11 @@ impl SessionTask {
         let StartPlan {
             resume,
             settings,
+            permission_mode_id,
             handoff,
         } = self.plan;
+        shared.set_permission_mode_id(&permission_mode_id);
+        shared.attach(Arc::downgrade(&shared), commands.downgrade());
         let opened = |result: Result<Opened>| match result {
             Ok(opened) => {
                 let session = Session {
