@@ -10,6 +10,8 @@ pub enum FfiError {
     #[error("{0}")]
     Unauthorized(String),
     #[error("{0}")]
+    ProjectUntrusted(String),
+    #[error("{0}")]
     Request(String),
     #[error("{0}")]
     Connection(String),
@@ -23,6 +25,9 @@ impl From<ClientError> for FfiError {
                 Self::InvalidAddress(message)
             }
             ClientError::Api { status: 401, .. } => Self::Unauthorized(message),
+            ClientError::Api { ref code, .. } if code == wire::CODE_PROJECT_UNTRUSTED => {
+                Self::ProjectUntrusted(message)
+            }
             ClientError::Api { .. } | ClientError::InvalidId => Self::Request(message),
             ClientError::Transport(_) | ClientError::Protocol(_) | ClientError::Unavailable(_) => {
                 Self::Connection(message)
@@ -268,6 +273,119 @@ impl From<wire::AgentState> for AgentSnapshot {
             text: state.text,
             tool_calls: state.tools.into_iter().map(Into::into).collect(),
             approvals: state.permissions.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct TrustedProject {
+    pub project_path: String,
+    pub trusted_at_ms: i64,
+}
+
+impl From<wire::TrustedProject> for TrustedProject {
+    fn from(project: wire::TrustedProject) -> Self {
+        Self {
+            project_path: project.project_path,
+            trusted_at_ms: project.trusted_at_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct HookEntry {
+    pub source_file: String,
+    pub event: String,
+    pub commands: Vec<String>,
+    pub runs_on_start: bool,
+}
+
+impl From<wire::HookEntry> for HookEntry {
+    fn from(hook: wire::HookEntry) -> Self {
+        Self {
+            source_file: hook.source_file,
+            event: hook.event,
+            commands: hook.commands,
+            runs_on_start: hook.runs_on_start,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ProjectMcpServer {
+    pub source_file: String,
+    pub name: String,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub url: Option<String>,
+}
+
+impl From<wire::ProjectMcpServer> for ProjectMcpServer {
+    fn from(server: wire::ProjectMcpServer) -> Self {
+        Self {
+            source_file: server.source_file,
+            name: server.name,
+            command: server.command,
+            args: server.args,
+            url: server.url,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct PermissionRule {
+    pub source_file: String,
+    pub rule: String,
+}
+
+impl From<wire::PermissionRule> for PermissionRule {
+    fn from(rule: wire::PermissionRule) -> Self {
+        Self {
+            source_file: rule.source_file,
+            rule: rule.rule,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ProjectInspection {
+    pub project_path: String,
+    pub trusted: bool,
+    pub trusted_at_ms: Option<i64>,
+    pub has_executable_config: bool,
+    pub settings_files: Vec<String>,
+    pub hooks: Vec<HookEntry>,
+    pub permission_allows: Vec<PermissionRule>,
+    pub mcp_servers: Vec<ProjectMcpServer>,
+    pub instruction_files: Vec<String>,
+    pub claude_agents: Vec<String>,
+    pub claude_commands: Vec<String>,
+    pub claude_skills: Vec<String>,
+    pub codex_files: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+impl From<wire::ProjectInspection> for ProjectInspection {
+    fn from(report: wire::ProjectInspection) -> Self {
+        Self {
+            project_path: report.project_path,
+            trusted: report.trusted,
+            trusted_at_ms: report.trusted_at_ms,
+            has_executable_config: report.has_executable_config,
+            settings_files: report.settings_files,
+            hooks: report.hooks.into_iter().map(Into::into).collect(),
+            permission_allows: report
+                .permission_allows
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            mcp_servers: report.mcp_servers.into_iter().map(Into::into).collect(),
+            instruction_files: report.instruction_files,
+            claude_agents: report.claude_agents,
+            claude_commands: report.claude_commands,
+            claude_skills: report.claude_skills,
+            codex_files: report.codex_files,
+            warnings: report.warnings,
         }
     }
 }
