@@ -114,7 +114,10 @@ fn a_turn_is_checkpointed_diffed_reverted_committed_and_pushed() {
     client.cancel_turn(&session.id).unwrap();
     let ended = checkpoint(&mut events, true);
 
-    assert_eq!(client.turns(&thread.id).unwrap(), std::slice::from_ref(&ended));
+    assert_eq!(
+        client.turns(&thread.id).unwrap(),
+        std::slice::from_ref(&ended)
+    );
     let diff = client
         .diff(&thread.id, &DiffTarget::LatestTurn, false)
         .unwrap();

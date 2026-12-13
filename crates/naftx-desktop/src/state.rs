@@ -276,6 +276,8 @@ impl ViewState {
             ServerEvent::Ready { .. }
             | ServerEvent::SessionOutput { .. }
             | ServerEvent::Pong
+            | ServerEvent::GitCheckpoint { .. }
+            | ServerEvent::GitChanged { .. }
             | ServerEvent::Error { .. } => {}
         }
         Effect::None
