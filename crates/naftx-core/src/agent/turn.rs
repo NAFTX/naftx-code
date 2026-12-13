@@ -718,6 +718,7 @@ impl Shared {
         inner.message_id = None;
         inner.plan_requests.clear();
         inner.plan_approved = false;
+        inner.reverts = 0;
         self.publish(&mut inner, AgentChange::TurnStarted);
         Ok(recorded)
     }
