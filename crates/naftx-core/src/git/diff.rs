@@ -66,6 +66,10 @@ pub struct FileDiff {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Diff {
+    /// The commit compared from; `None` for an empty tree.
+    pub from: Option<String>,
+    /// The commit compared to; `None` for the files on disk.
+    pub to: Option<String>,
     pub files: Vec<FileDiff>,
     pub additions: u32,
     pub deletions: u32,

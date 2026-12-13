@@ -16,9 +16,13 @@ use crate::agent::{
     AgentBackend, AgentEvent, AgentManager, AgentState, AgentUpdate, ClaudeBackend,
 };
 use crate::config::{self, Config};
-use crate::db::{self, Db, DeviceRecord, MessageRecord, Role, ThreadRecord};
+use crate::db::{self, Db, DeviceRecord, MessageRecord, Role, ThreadRecord, TurnRecord};
 use crate::pty::{AgentCommand, SessionEvent, SessionInfo, SessionManager, TerminalSize};
 use crate::{CoreError, Result, fsutil, telemetry, worktree};
+
+mod git;
+
+pub use git::DiffTarget;
 
 const EVENT_CAPACITY: usize = 1024;
 const MAX_TITLE_BYTES: usize = 512;
@@ -27,13 +31,26 @@ const MAX_BODY_BYTES: usize = 1024 * 1024;
 #[derive(Debug, Clone)]
 pub enum EngineEvent {
     ThreadCreated(ThreadRecord),
-    ThreadDeleted { thread_id: String },
+    ThreadDeleted {
+        thread_id: String,
+    },
     MessageAdded(MessageRecord),
-    MessageDeleted { thread_id: String, id: String },
+    MessageDeleted {
+        thread_id: String,
+        id: String,
+    },
     SettingsChanged(Config),
-    DeviceRevoked { device_id: String },
+    DeviceRevoked {
+        device_id: String,
+    },
     Session(SessionEvent),
     Agent(AgentUpdate),
+    /// A checkpoint was taken at the start or end of an agent turn.
+    GitCheckpoint(TurnRecord),
+    /// A thread's worktree, branch or remote changed; fetch its status again.
+    GitChanged {
+        thread_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +68,7 @@ pub struct Engine {
     db: Arc<Db>,
     sessions: SessionManager,
     agents: AgentManager,
+    turns: Arc<git::TurnCheckpoints>,
     /// Serializes starting an agent with deleting its thread, by thread id.
     thread_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     events: broadcast::Sender<EngineEvent>,
@@ -129,8 +147,11 @@ impl Engine {
             // Sending fails only when nobody is subscribed.
             let _ = session_events.send(EngineEvent::Session(event));
         });
-        let (agent_db, agent_events) = (db.clone(), events.clone());
+        let turns = Arc::new(git::TurnCheckpoints::new(home, db.clone(), events.clone()));
+        let (agent_db, agent_events, agent_turns) = (db.clone(), events.clone(), turns.clone());
         let agents = AgentManager::new(backend, move |event| {
+            // Before the turn's end is relayed, so clients can fetch its diff.
+            agent_turns.observe(&event);
             relay(&agent_db, &agent_events, event);
         });
         Ok(Self {
@@ -139,6 +160,7 @@ impl Engine {
             db,
             sessions,
             agents,
+            turns,
             thread_locks: Mutex::default(),
             events,
         })
@@ -257,6 +279,10 @@ impl Engine {
         self.emit(EngineEvent::ThreadDeleted {
             thread_id: id.to_owned(),
         });
+        let project = Path::new(&thread.project_path);
+        if let Err(err) = crate::git::delete_thread_refs(project, id) {
+            eprintln!("naftxd: checkpoints of a deleted thread were kept: {err}");
+        }
 
         let worktrees = self.worktrees_dir();
         let removed = worktree::remove_if_clean(Path::new(&thread.project_path), &worktrees, id);
@@ -350,7 +376,9 @@ impl Engine {
         let (thread_id, agent_session_id) = self.agents.identify(session_id)?;
         self.agents.prompt(session_id, text, || {
             self.db.add_agent_session(&thread_id, &agent_session_id)?;
-            self.add_message(&thread_id, Role::User, text)
+            let message = self.add_message(&thread_id, Role::User, text)?;
+            self.turns.begin(&thread_id);
+            Ok(message)
         })
     }
 

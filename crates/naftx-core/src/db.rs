@@ -12,6 +12,10 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::{CoreError, Result};
 
+mod turns;
+
+pub use turns::TurnRecord;
+
 pub const FILE_NAME: &str = "naftx.db";
 
 const SCHEMA: &str = "
@@ -109,6 +113,7 @@ impl Db {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(turns::SCHEMA)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
