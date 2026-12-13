@@ -10,6 +10,7 @@ mod error;
 mod lifetime;
 mod pwa;
 mod routes;
+mod trust;
 mod ws;
 
 use std::future::Future;

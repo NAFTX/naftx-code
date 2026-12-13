@@ -78,6 +78,18 @@ pub fn remove_if_clean(project: &Path, worktrees_dir: &Path, id: &str) -> Result
     Ok(())
 }
 
+/// If `path` is inside a linked git worktree, returns the canonical root of
+/// the source repository's working tree.
+pub fn source_project(path: &Path) -> Option<PathBuf> {
+    let repo = Repository::discover(path).ok()?;
+    if !repo.is_worktree() {
+        return None;
+    }
+    let common = Repository::open(repo.commondir()).ok()?;
+    let workdir = common.workdir()?;
+    fsutil::canonical_dir(workdir).ok()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -136,5 +148,18 @@ pub(crate) mod tests {
     fn rejects_ids_that_could_escape_the_worktree_directory() {
         let dir = tempfile::tempdir().unwrap();
         assert!(ensure(dir.path(), dir.path(), "../x").is_err());
+    }
+
+    #[test]
+    fn resolves_linked_worktree_to_source_project() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        init_repo(project.path());
+        let root = home.path().join("worktrees");
+
+        let created = ensure(project.path(), &root, "abc").unwrap();
+        let expected = fsutil::canonical_dir(project.path()).unwrap();
+        assert_eq!(source_project(&created.path), Some(expected));
+        assert_eq!(source_project(project.path()), None);
     }
 }

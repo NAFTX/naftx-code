@@ -3,8 +3,8 @@ use std::sync::Arc;
 use naftx_protocol::client::Client;
 
 use crate::records::{
-    AgentSnapshot, ChatMessage, DaemonHealth, FfiError, RunningSession, SupportedAgent,
-    ThreadRemoval, ThreadSummary,
+    AgentSnapshot, ChatMessage, DaemonHealth, FfiError, ProjectInspection, RunningSession,
+    SupportedAgent, ThreadRemoval, ThreadSummary, TrustedProject,
 };
 
 type Result<T> = std::result::Result<T, FfiError>;
@@ -120,6 +120,27 @@ impl NaftxClient {
     /// Abandons the agent's turn in progress; the session stays open.
     pub fn cancel_turn(&self, session_id: String) -> Result<()> {
         Ok(self.inner.cancel_turn(&session_id)?)
+    }
+
+    pub fn list_trusted_projects(&self) -> Result<Vec<TrustedProject>> {
+        Ok(self
+            .inner
+            .trusted_projects()?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub fn inspect_project(&self, project_path: String) -> Result<ProjectInspection> {
+        Ok(self.inner.inspect_project(&project_path)?.into())
+    }
+
+    pub fn trust_project(&self, project_path: String) -> Result<TrustedProject> {
+        Ok(self.inner.trust_project(&project_path)?.into())
+    }
+
+    pub fn revoke_project_trust(&self, project_path: String) -> Result<()> {
+        Ok(self.inner.revoke_project_trust(&project_path)?)
     }
 }
 

@@ -3,6 +3,7 @@
 mod detach;
 mod local;
 mod stream;
+mod trust;
 mod url;
 
 use std::time::Duration;
@@ -14,8 +15,9 @@ use ureq::http::Response;
 
 use crate::{
     AgentKind, AgentPrompt, AgentState, ApiError, CreateThread, Device, Health, Message,
-    PairRequest, PairResponse, PairingCode, PermissionAnswer, PostMessage, Session, SessionInput,
-    SessionSize, Settings, StartSession, Thread, ThreadDeletion, UpdateTelemetry,
+    PairRequest, PairResponse, PairingCode, PermissionAnswer, PostMessage, ProjectUntrustedError,
+    Session, SessionInput, SessionSize, Settings, StartSession, Thread, ThreadDeletion,
+    UpdateTelemetry,
 };
 
 pub use detach::spawn_detached;
@@ -47,11 +49,24 @@ pub enum ClientError {
         status: u16,
         code: String,
         message: String,
+        /// Populated when `code == "project_untrusted"`.
+        untrusted: Option<Box<ProjectUntrustedError>>,
     },
     #[error("unexpected response from the daemon: {0}")]
     Protocol(String),
     #[error("naftxd is unavailable: {0}")]
     Unavailable(String),
+}
+
+impl ClientError {
+    /// Returns the untrusted-project payload when an API call failed with
+    /// `project_untrusted`.
+    pub fn project_untrusted(&self) -> Option<&ProjectUntrustedError> {
+        match self {
+            Self::Api { untrusted, .. } => untrusted.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 fn transport(err: impl std::fmt::Display) -> ClientError {
@@ -98,14 +113,20 @@ fn check(mut response: Response<Body>) -> Result<Response<Body>> {
         return Ok(response);
     }
     let text = response.body_mut().read_to_string().unwrap_or_default();
-    let error = serde_json::from_str::<ApiError>(&text).unwrap_or_else(|_| ApiError {
-        code: "http".into(),
-        message: format!("HTTP {status}: {text}"),
-    });
+    let error = serde_json::from_str::<ApiError>(&text)
+        .unwrap_or_else(|_| ApiError::new("http", format!("HTTP {status}: {text}")));
+    let untrusted = match (error.project_path, error.inspection) {
+        (Some(project_path), Some(inspection)) => Some(Box::new(ProjectUntrustedError {
+            project_path,
+            inspection: *inspection,
+        })),
+        _ => None,
+    };
     Err(ClientError::Api {
         status: status.as_u16(),
         code: error.code,
         message: error.message,
+        untrusted,
     })
 }
 

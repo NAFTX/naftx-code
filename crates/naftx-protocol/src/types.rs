@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const DEFAULT_PORT: u16 = 4747;
 pub const SERVICE_NAME: &str = "naftxd";
 
@@ -168,6 +168,23 @@ pub struct Device {
 pub struct ApiError {
     pub code: String,
     pub message: String,
+    /// Present when `code == "project_untrusted"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_path: Option<String>,
+    /// Present when `code == "project_untrusted"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspection: Option<Box<ProjectInspection>>,
+}
+
+impl ApiError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            project_path: None,
+            inspection: None,
+        }
+    }
 }
 
 /// Messages a client sends over the `/api/events` WebSocket.
@@ -213,6 +230,11 @@ pub enum ServerEvent {
     SettingsChanged {
         settings: Settings,
     },
+    ProjectTrustChanged {
+        project_path: String,
+        trusted: bool,
+        trusted_at_ms: Option<i64>,
+    },
     SessionStarted {
         session: Session,
     },
@@ -243,8 +265,10 @@ pub enum ServerEvent {
 }
 
 mod agent;
+mod trust;
 
 pub use agent::*;
+pub use trust::*;
 
 #[cfg(test)]
 mod tests {

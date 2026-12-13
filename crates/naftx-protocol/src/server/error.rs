@@ -7,9 +7,10 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use naftx_core::CoreError;
 use naftx_core::daemon::Engine;
+use naftx_core::trust::TrustError;
 
-use super::AppState;
-use crate::ApiError;
+use super::{AppState, trust};
+use crate::{ApiError, CODE_PROJECT_UNTRUSTED};
 
 #[derive(Debug)]
 pub(crate) struct Failure {
@@ -21,10 +22,7 @@ impl Failure {
     pub(crate) fn new(status: StatusCode, code: &str, message: impl Into<String>) -> Self {
         Self {
             status,
-            body: ApiError {
-                code: code.to_owned(),
-                message: message.into(),
-            },
+            body: ApiError::new(code, message),
         }
     }
 
@@ -57,17 +55,40 @@ impl Failure {
 
 impl From<CoreError> for Failure {
     fn from(err: CoreError) -> Self {
-        let (status, code) = match &err {
-            CoreError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
-            CoreError::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid"),
-            CoreError::DirtyWorktree(_) => (StatusCode::CONFLICT, "dirty_worktree"),
-            CoreError::Git(_) => (StatusCode::UNPROCESSABLE_ENTITY, "git"),
-            CoreError::Pty(_) => (StatusCode::UNPROCESSABLE_ENTITY, "terminal"),
-            CoreError::Agent(_) => (StatusCode::UNPROCESSABLE_ENTITY, "agent"),
-            CoreError::Busy => (StatusCode::CONFLICT, "busy"),
-            _ => return Self::internal(err),
-        };
-        Self::new(status, code, err.to_string())
+        match err {
+            CoreError::ProjectUntrusted {
+                project_path,
+                inspection,
+            } => {
+                let message =
+                    format!("project must be trusted before starting an agent: {project_path}");
+                Self {
+                    status: StatusCode::FORBIDDEN,
+                    body: ApiError {
+                        code: CODE_PROJECT_UNTRUSTED.to_owned(),
+                        message,
+                        project_path: Some(project_path),
+                        inspection: Some(Box::new(trust::inspection(*inspection))),
+                    },
+                }
+            }
+            CoreError::Trust(
+                err @ (TrustError::InvalidPath { .. } | TrustError::NotDirectory(_)),
+            ) => Self::new(StatusCode::BAD_REQUEST, "invalid", err.to_string()),
+            other => {
+                let (status, code) = match &other {
+                    CoreError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+                    CoreError::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid"),
+                    CoreError::DirtyWorktree(_) => (StatusCode::CONFLICT, "dirty_worktree"),
+                    CoreError::Git(_) => (StatusCode::UNPROCESSABLE_ENTITY, "git"),
+                    CoreError::Pty(_) => (StatusCode::UNPROCESSABLE_ENTITY, "terminal"),
+                    CoreError::Agent(_) => (StatusCode::UNPROCESSABLE_ENTITY, "agent"),
+                    CoreError::Busy => (StatusCode::CONFLICT, "busy"),
+                    _ => return Self::internal(other),
+                };
+                Self::new(status, code, other.to_string())
+            }
+        }
     }
 }
 

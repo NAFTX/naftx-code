@@ -32,6 +32,13 @@ pub enum CoreError {
     Invalid(String),
     #[error("worktree {} has uncommitted changes", .0.display())]
     DirtyWorktree(PathBuf),
+    #[error("project must be trusted before starting an agent: {project_path}")]
+    ProjectUntrusted {
+        project_path: String,
+        inspection: Box<crate::trust::ProjectInspection>,
+    },
+    #[error(transparent)]
+    Trust(#[from] crate::trust::TrustError),
 }
 
 impl CoreError {

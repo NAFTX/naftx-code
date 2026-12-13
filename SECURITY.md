@@ -21,12 +21,13 @@ A change that breaks any of these is a security bug.
 | --- | --- | --- |
 | Diagnostics are off by default. Nothing is sent unless the user opted in, `DO_NOT_TRACK` is not `1`, and an endpoint was compiled in. | `naftx-core/src/telemetry.rs` | `naftx-core/tests/telemetry.rs` |
 | Diagnostic identifiers are random, local, and rotate daily. No other tool's files are read to build them. | `naftx-core/src/telemetry.rs` | same |
-| Deleting a thread, message or device runs a real `DELETE` and `VACUUM`. There are no soft-delete flags. | `naftx-core/src/db.rs` | byte-level tests in `db.rs` |
+| Deleting a thread, message, device or trusted project runs a real `DELETE` and `VACUUM`. There are no soft-delete flags. | `naftx-core/src/db.rs` | byte-level tests in `db.rs` |
 | `naftxd` listens on `127.0.0.1` only. No option binds another address. | `naftx-protocol/src/server/mod.rs` | `naftx-protocol/tests/daemon.rs` |
 | Every API call and event stream needs a token. Pairing codes are single use and expire after five minutes. | `naftx-protocol/src/server/` | `auth.rs`, `tests/daemon.rs` |
 | Clients refuse plain HTTP to any non-loopback host. | `naftx-protocol/src/client/url.rs` | same file |
 | MCP secrets live in the OS keychain and are placed only in the child's environment. | `naftx-extensions/src/mcp/` | `pool.rs`, `config.rs` |
 | Claude is started in the mode that asks before acting, or not at all. NAFTX never approves an action by itself. | `naftx-core/src/agent/` | `agent/tests.rs` |
+| No agent or terminal session starts in a project until a local client explicitly trusts its canonical source project root. Inspection reads only files inside the project. | `naftx-core/src/trust.rs`, `naftx-core/src/daemon.rs`, `naftx-protocol/src/server/trust.rs` | `trust.rs`, `daemon.rs`, `tests/daemon.rs` |
 | NAFTX offers no Claude sign-in and reads no Claude credentials. | `naftx-core/src/agent/process.rs` | none |
 | The bundled Claude adapter is a pinned version with a pinned checksum. | `scripts/fetch-claude-adapter.sh` | none |
 | The desktop app does not link storage, git, PTY or keychain code. | crate dependencies | `naftx-desktop/tests/boundaries.rs` |
@@ -38,12 +39,13 @@ A change that breaks any of these is a security bug.
 home directory can control the daemon.
 
 **Paired devices** can read and delete threads and messages, create threads for
-directories on the host, start the built-in agents, type into running terminal
-sessions, send prompts to Claude and approve its actions. **Treat pairing a
-device as granting it code execution on the host.**
-Paired devices cannot change settings, pair or revoke devices, stop the daemon,
-or launch arbitrary programs directly. Revoke a lost device with
-`naftx pair revoke <id>`.
+directories on the host, inspect project trust status, start the built-in agents
+in already-trusted projects, type into running terminal sessions, send prompts
+to Claude and approve its actions. **Treat pairing a device as granting it code
+execution on the host.**
+Paired devices cannot change settings, grant or revoke project trust, pair or
+revoke devices, stop the daemon, or launch arbitrary programs directly. Revoke a
+lost device with `naftx pair revoke <id>`.
 
 **Untrusted:** other hosts on the network, web pages in the user's browser, and
 the transport between a remote device and the host. Remote access is expected to
@@ -61,9 +63,12 @@ daemon never treats a loopback address as proof of identity.
 - Asking before acting is Claude's behaviour, not a sandbox. Allow rules in your
   Claude settings still apply without asking, as does any lasting permission you
   grant from an approval.
-- Starting Claude in a project loads that project's Claude settings, and no trust
-  prompt is shown. Hooks committed to the repository can run commands. Start
-  Claude only in repositories you trust.
+- Starting an agent in a trusted project loads that project's agent settings
+  (`.claude/settings.json`, `.mcp.json`, `.codex/`, etc.). Trust is recorded
+  per canonical source project root and must be granted locally after inspecting
+  project-local configuration; however, subsequent git updates inside an
+  already-trusted repository can change those files without re-prompting.
+  Revoke trust at any time with `naftx trust revoke <path>`.
 - Prompts and the files Claude reads are sent to Anthropic by Claude itself,
   under your own account. NAFTX sends nothing.
 - Deleting a thread keeps its git worktree if it holds uncommitted work, and

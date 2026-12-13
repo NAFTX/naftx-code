@@ -10,11 +10,12 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
+use crate::trust::TrustedProject;
 use crate::{CoreError, Result};
 
 pub const FILE_NAME: &str = "naftx.db";
 
-const SCHEMA: &str = "
+const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS threads (
     id            TEXT PRIMARY KEY,
     title         TEXT NOT NULL,
@@ -43,6 +44,15 @@ CREATE TABLE IF NOT EXISTS devices (
     created_at_ms INTEGER NOT NULL
 );
 PRAGMA user_version = 1;
+";
+
+const SCHEMA_V2: &str = "
+CREATE TABLE IF NOT EXISTS trusted_projects (
+    project_key   TEXT PRIMARY KEY,
+    project_path  TEXT NOT NULL,
+    trusted_at_ms INTEGER NOT NULL
+);
+PRAGMA user_version = 2;
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,7 +118,7 @@ impl Db {
         conn.pragma_update(None, "secure_delete", "ON")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
-        conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -272,6 +282,57 @@ impl Db {
         self.delete_and_vacuum("DELETE FROM devices WHERE id = ?1", &[id], "device")
     }
 
+    pub fn upsert_trusted_project(
+        &self,
+        project_key: &str,
+        project_path: &str,
+        trusted_at_ms: i64,
+    ) -> Result<TrustedProject> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO trusted_projects (project_key, project_path, trusted_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(project_key) DO UPDATE SET project_path = excluded.project_path",
+            params![project_key, project_path, trusted_at_ms],
+        )?;
+        let record = conn.query_row(
+            "SELECT project_path, trusted_at_ms FROM trusted_projects WHERE project_key = ?1",
+            [project_key],
+            trusted_project_from_row,
+        )?;
+        Ok(record)
+    }
+
+    pub fn trusted_project(&self, project_key: &str) -> Result<Option<TrustedProject>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT project_path, trusted_at_ms FROM trusted_projects WHERE project_key = ?1",
+                [project_key],
+                trusted_project_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn trusted_projects(&self) -> Result<Vec<TrustedProject>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT project_path, trusted_at_ms
+             FROM trusted_projects ORDER BY trusted_at_ms DESC, rowid DESC",
+        )?;
+        let rows = stmt.query_map([], trusted_project_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Hard-deletes a trusted project entry and compacts the database file.
+    pub fn delete_trusted_project(&self, project_key: &str) -> Result<()> {
+        self.delete_and_vacuum(
+            "DELETE FROM trusted_projects WHERE project_key = ?1",
+            &[project_key],
+            "trusted project",
+        )
+    }
+
     fn delete_and_vacuum(&self, sql: &str, args: &[&str], what: &'static str) -> Result<()> {
         let conn = self.conn();
         if conn.execute(sql, rusqlite::params_from_iter(args))? == 0 {
@@ -281,6 +342,24 @@ impl Db {
         conn.execute_batch("VACUUM")?;
         Ok(())
     }
+}
+
+fn migrate(conn: &Connection) -> Result<()> {
+    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version < 1 {
+        conn.execute_batch(SCHEMA_V1)?;
+    }
+    if version < 2 {
+        conn.execute_batch(SCHEMA_V2)?;
+    }
+    Ok(())
+}
+
+fn trusted_project_from_row(row: &Row<'_>) -> rusqlite::Result<TrustedProject> {
+    Ok(TrustedProject {
+        project_path: row.get(0)?,
+        trusted_at_ms: row.get(1)?,
+    })
 }
 
 fn thread_from_row(row: &Row<'_>) -> rusqlite::Result<ThreadRecord> {
@@ -389,5 +468,45 @@ mod tests {
         db.insert_message(&message("m", "a", "x")).unwrap();
         assert!(db.delete_message("b", "m").is_err());
         assert_eq!(db.messages("a").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn revoking_a_trusted_project_removes_its_bytes_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join(FILE_NAME)).unwrap();
+        let path = "/tmp/NAFTX-TRUST-CANARY-PROJECT";
+        let record = db.upsert_trusted_project(path, path, 42).unwrap();
+        assert_eq!(record.trusted_at_ms, 42);
+        assert!(on_disk(dir.path(), "NAFTX-TRUST-CANARY-PROJECT"));
+
+        db.delete_trusted_project(path).unwrap();
+
+        assert!(db.trusted_projects().unwrap().is_empty());
+        assert!(!on_disk(dir.path(), "NAFTX-TRUST-CANARY-PROJECT"));
+        assert!(matches!(
+            db.delete_trusted_project(path),
+            Err(CoreError::NotFound("trusted project"))
+        ));
+    }
+
+    #[test]
+    fn migrates_v1_database_without_losing_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute(
+                "INSERT INTO threads (id, title, project_path, created_at_ms, updated_at_ms)
+                 VALUES ('t1', 'kept', '/tmp/p', 1, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.threads().unwrap().len(), 1);
+        assert!(db.trusted_projects().unwrap().is_empty());
+        let saved = db.upsert_trusted_project("/tmp/p", "/tmp/p", 99).unwrap();
+        assert_eq!(saved.project_path, "/tmp/p");
     }
 }
