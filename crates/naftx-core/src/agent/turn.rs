@@ -355,6 +355,19 @@ impl Shared {
         inner.state.settings = settings;
     }
 
+    pub(super) fn codex_permission_violation(&self, reason: String) {
+        let mut inner = self.lock();
+        inner.stopping = true;
+        inner.controls.settings.mode = inner.controls.supervised().map(str::to_owned);
+        let settings = inner.controls.settings.clone();
+        self.publish(&mut inner, AgentChange::Settings(settings));
+        if inner.state.busy {
+            self.finish_locked(&mut inner, TurnOutcome::Failed, Some(reason));
+        } else {
+            self.save(&inner, Role::System, reason);
+        }
+    }
+
     pub(super) fn cancelling(&self) -> bool {
         self.lock().cancelling
     }

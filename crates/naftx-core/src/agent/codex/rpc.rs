@@ -102,10 +102,20 @@ impl Rpc {
     // Startup and deletion are serial. Ignore replayed history and refuse any
     // server requests until there is a live turn and a person can answer.
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Message> {
+        let opening = matches!(method, "thread/start" | "thread/resume");
+        let cwd = params["cwd"].as_str().map(std::path::PathBuf::from);
         let id = self.request(method, params).await?;
         loop {
             let msg = self.read().await?;
-            if msg.method.is_some() {
+            if let Some(notification) = &msg.method {
+                // A settings echo can arrive before thread/start or resume
+                // returns. Never discard an escalation as replayed history.
+                if opening
+                    && let Some(cwd) = &cwd
+                    && (notification.starts_with("thread/") || notification.starts_with("turn/"))
+                {
+                    super::permissions::check(&msg.params, "read-only", cwd)?;
+                }
                 if !msg.id.is_null() {
                     self.unsupported(msg.id).await?;
                 }
