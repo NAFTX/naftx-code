@@ -7,6 +7,7 @@
 mod auth;
 mod convert;
 mod error;
+mod git;
 mod lifetime;
 mod pwa;
 mod routes;

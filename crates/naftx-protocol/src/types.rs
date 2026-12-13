@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const DEFAULT_PORT: u16 = 4747;
 pub const SERVICE_NAME: &str = "naftxd";
 
@@ -232,6 +232,14 @@ pub enum ServerEvent {
         seq: u64,
         change: AgentChange,
     },
+    /// A worktree checkpoint was taken at the start or end of an agent turn.
+    GitCheckpoint {
+        checkpoint: TurnCheckpoint,
+    },
+    /// A thread's files, branch or remote changed; fetch its [`GitStatus`] again.
+    GitChanged {
+        thread_id: String,
+    },
     /// The client fell behind and events were dropped; it should reload.
     Lagged {
         skipped: u64,
@@ -243,8 +251,10 @@ pub enum ServerEvent {
 }
 
 mod agent;
+mod git;
 
 pub use agent::*;
+pub use git::*;
 
 #[cfg(test)]
 mod tests {

@@ -71,3 +71,7 @@ ureq.workspace = true
 [[test]]
 name = "daemon"
 required-features = ["client", "server"]
+
+[[test]]
+name = "git"
+required-features = ["client", "server"]
