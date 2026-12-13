@@ -488,6 +488,9 @@ fn a_chosen_mode_survives_restarts_and_moves_between_agents() {
 
     let codex = f.start_as(AgentKind::Codex);
     assert_eq!(f.session_mode(&codex), "full-access");
+    let start = &f.agent.received("thread/start")[0];
+    assert_eq!(start["approvalPolicy"], "never");
+    assert_eq!(start["sandbox"], "danger-full-access");
 
     // Chosen for the thread, a running agent follows.
     let thread = f
@@ -497,6 +500,10 @@ fn a_chosen_mode_survives_restarts_and_moves_between_agents() {
     assert_eq!(thread.permission_mode, PermissionMode::AutoAcceptEdits);
     assert_eq!(f.session_mode(&codex), "auto");
     assert_eq!(f.turn(&codex, "hi"), TurnOutcome::Completed);
+    assert_eq!(
+        f.agent.received("turn/start")[0]["approvalPolicy"],
+        "on-request"
+    );
     let claude = f.start();
     assert_eq!(f.session_mode(&claude), "acceptEdits");
 }
@@ -509,6 +516,8 @@ fn a_mode_the_agent_does_not_offer_falls_back_to_asking() {
         .unwrap();
     let session = f.start();
     assert_eq!(f.session_mode(&session), "default");
+    let codex = f.start_as(AgentKind::Codex);
+    assert_eq!(f.session_mode(&codex), "read-only");
     // The choice is the thread's still.
     assert_eq!(f.thread_mode(), (PermissionMode::FullAccess, false));
 }
@@ -1008,7 +1017,7 @@ fn codex_waits_for_a_person_and_interrupts_without_closing() {
 }
 
 #[test]
-fn codex_restores_choices_after_supervised_resume_and_falls_back_to_handoff() {
+fn codex_restores_choices_on_resume_and_falls_back_to_handoff() {
     let mut f = fixture(Behaviour::Normal);
     let id = f.start_as(AgentKind::Codex);
     f.engine.set_agent_option(&id, "model", "large").unwrap();
@@ -1036,13 +1045,14 @@ fn codex_restores_choices_after_supervised_resume_and_falls_back_to_handoff() {
     let id = f.start_as(AgentKind::Codex);
     let resumed = &f.agent.received("thread/resume")[0];
     assert_eq!(resumed["threadId"], "codex-1");
-    assert_eq!(resumed["approvalPolicy"], "untrusted");
+    assert_eq!(resumed["approvalPolicy"], "never");
+    assert_eq!(resumed["sandbox"], "danger-full-access");
     assert_eq!(f.turn(&id, "again"), TurnOutcome::Completed);
     let turns = f.agent.received("turn/start");
     let last = turns.last().unwrap();
     assert_eq!(last["input"].as_array().unwrap().len(), 1);
-    assert_eq!(last["approvalPolicy"], "untrusted");
-    assert_eq!(last["sandboxPolicy"]["type"], "workspaceWrite");
+    assert_eq!(last["approvalPolicy"], "never");
+    assert_eq!(last["sandboxPolicy"]["type"], "dangerFullAccess");
     assert_eq!(last["model"], "large");
     assert_eq!(last["effort"], "high");
     f.engine.stop_session(&id).unwrap();

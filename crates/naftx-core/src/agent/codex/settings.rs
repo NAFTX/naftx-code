@@ -41,8 +41,36 @@ pub(super) struct Catalog {
     pub plan: bool,
 }
 
+// Thread requests use kebab-case sandbox names, turns use tagged policies.
+pub(super) fn permissions(mode: &str) -> (&'static str, &'static str, &'static str) {
+    match mode {
+        "full-access" => ("never", "danger-full-access", "dangerFullAccess"),
+        "auto" => ("on-request", "workspace-write", "workspaceWrite"),
+        "plan" => ("untrusted", "read-only", "readOnly"),
+        _ => ("untrusted", "workspace-write", "workspaceWrite"),
+    }
+}
+
 impl Catalog {
-    pub fn initial(&self, thread: &Value, saved: &[(String, String)]) -> Result<AgentSettings> {
+    pub fn requested_mode(&self, saved: &[(String, String)]) -> &'static str {
+        match saved
+            .iter()
+            .find(|(k, _)| k == MODE_KEY)
+            .map(|(_, v)| v.as_str())
+        {
+            Some("plan") if self.plan => "plan",
+            Some("full-access") => "full-access",
+            Some("auto") => "auto",
+            _ => "read-only",
+        }
+    }
+
+    pub fn initial(
+        &self,
+        thread: &Value,
+        mode: &str,
+        saved: &[(String, String)],
+    ) -> Result<AgentSettings> {
         let mut modes = vec![
             (
                 "read-only",
@@ -64,7 +92,7 @@ impl Catalog {
             modes.push(("plan", "Plan", "Plan the work in a read-only sandbox."));
         }
         let mut settings = AgentSettings {
-            mode: Some("read-only".into()),
+            mode: Some(mode.into()),
             modes: modes
                 .into_iter()
                 .map(|(id, name, description)| AgentMode {
@@ -100,17 +128,8 @@ impl Catalog {
         });
         self.efforts(&mut settings, thread["reasoningEffort"].as_str());
         // Restore the model first, since it determines which efforts are valid.
-        for key in [MODE_KEY, "option:model", "option:thought_level"] {
+        for key in ["option:model", "option:thought_level"] {
             if let Some((_, value)) = saved.iter().find(|(k, _)| k == key) {
-                // A saved setting is never permission to elevate a new process.
-                if key == MODE_KEY
-                    && !matches!(
-                        ModePreset::of(value),
-                        Some(ModePreset::Supervised | ModePreset::Plan)
-                    )
-                {
-                    continue;
-                }
                 let _ = self.change(&mut settings, key.strip_prefix(OPTION_KEY), value);
             }
         }
@@ -185,12 +204,7 @@ impl Catalog {
 
     pub fn turn(&self, thread: &str, blocks: Vec<String>, settings: &AgentSettings) -> Value {
         let mode = settings.mode.as_deref();
-        let (policy, sandbox) = match mode {
-            Some("full-access") => ("never", "dangerFullAccess"),
-            Some("auto") => ("on-request", "workspaceWrite"),
-            Some("plan") => ("untrusted", "readOnly"),
-            _ => ("untrusted", "workspaceWrite"),
-        };
+        let (policy, _, sandbox) = permissions(mode.unwrap_or("read-only"));
         let input: Vec<_> = blocks
             .into_iter()
             .map(|text| json!({"type":"text","text":text,"text_elements":[]}))
