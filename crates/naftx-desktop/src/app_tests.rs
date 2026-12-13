@@ -643,3 +643,191 @@ fn keybindings_fire_when_terminal_is_focused_without_swallowing(cx: &mut TestApp
         "terminal must not receive input bytes for host shortcuts, got {inputs:?}"
     );
 }
+
+#[gpui::test]
+fn diff_picker_fetches_the_right_target_and_handles_git_events(cx: &mut TestAppContext) {
+    use naftx_protocol::{
+        CommitSummary, Diff, DiffHunk, DiffLine, DiffLineKind, DiffTarget, FileChange, FileDiff,
+        GitStatus, PullRequest, TurnCheckpoint,
+    };
+
+    let (shell, cx) = open(cx);
+    // Open diff panel via shortcut -> fetches Uncommitted (files_only=true, then false).
+    cx.simulate_keystrokes("secondary-d");
+    shell.read_with(cx, |shell, _| {
+        assert!(shell.diff_open);
+        assert_eq!(
+            shell.diff.requested_targets,
+            vec![
+                ("a".into(), DiffTarget::Uncommitted, true),
+                ("a".into(), DiffTarget::Uncommitted, false),
+            ]
+        );
+    });
+
+    // Switch through LatestTurn, Turn 2, Commit, and Branch targets.
+    for target in [
+        DiffTarget::LatestTurn,
+        DiffTarget::Turn { turn: 2 },
+        DiffTarget::Commit {
+            id: "abc1234".into(),
+        },
+        DiffTarget::Branch,
+    ] {
+        shell.update_in(cx, |shell, window, cx| {
+            shell.diff.requested_targets.clear();
+            shell.select_diff_target(target.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, _| {
+            assert_eq!(shell.diff.target, target);
+            assert_eq!(
+                shell.diff.requested_targets,
+                vec![
+                    ("a".into(), target.clone(), true),
+                    ("a".into(), target.clone(), false),
+                ]
+            );
+        });
+    }
+
+    // GitCheckpoint updates turns; GitChanged triggers a refetch of the active target.
+    shell.update_in(cx, |shell, window, cx| {
+        shell.diff.requested_targets.clear();
+        shell.handle_event(
+            ServerEvent::GitCheckpoint {
+                checkpoint: TurnCheckpoint {
+                    thread_id: "a".into(),
+                    turn: 1,
+                    start_commit: "111".into(),
+                    end_commit: Some("222".into()),
+                    started_at_ms: 1,
+                    ended_at_ms: Some(2),
+                },
+            },
+            window,
+            cx,
+        );
+        shell.handle_event(
+            ServerEvent::GitChanged {
+                thread_id: "a".into(),
+            },
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |shell, _| {
+        assert_eq!(shell.diff.turns.len(), 1);
+        assert_eq!(shell.diff.turns[0].turn, 1);
+        assert_eq!(
+            shell.diff.requested_targets,
+            vec![
+                ("a".into(), DiffTarget::Branch, true),
+                ("a".into(), DiffTarget::Branch, false),
+            ]
+        );
+    });
+
+    // Revert turn is disabled while the agent is busy, and requires confirmation when idle.
+    let session = Session {
+        id: "s".into(),
+        thread_id: "a".into(),
+        program: "claude".into(),
+        worktree_path: "/w".into(),
+        interface: SessionInterface::Agent,
+    };
+    event(&shell, cx, ServerEvent::SessionStarted { session });
+    agent(&shell, cx, 1, AgentChange::TurnStarted);
+    shell.update(cx, |shell, cx| shell.request_revert_turn(1, cx));
+    shell.read_with(cx, |shell, _| {
+        assert!(
+            shell.diff.confirm_revert_turn.is_none(),
+            "revert must be disabled while agent is busy"
+        );
+    });
+    agent(
+        &shell,
+        cx,
+        2,
+        AgentChange::TurnEnded {
+            outcome: naftx_protocol::TurnOutcome::Completed,
+            detail: None,
+        },
+    );
+    shell.update(cx, |shell, cx| shell.request_revert_turn(1, cx));
+    shell.read_with(cx, |shell, _| {
+        assert_eq!(shell.diff.confirm_revert_turn, Some(1));
+    });
+
+    // Render populated diff status, commits, PR URL, and unified hunks.
+    shell.update_in(cx, |shell, window, cx| {
+        shell.diff.status = Some(GitStatus {
+            thread_id: "a".into(),
+            branch: Some("naftx/a".into()),
+            head: Some("abc1234".into()),
+            base: Some("main".into()),
+            ahead_of_base: 2,
+            behind_base: 0,
+            upstream: Some("origin/naftx/a".into()),
+            ahead: 1,
+            behind: 0,
+            changed_files: 1,
+            remote_url: None,
+        });
+        shell.diff.commits = vec![CommitSummary {
+            id: "abc1234".into(),
+            short_id: "abc1234".into(),
+            summary: "Add feature".into(),
+            author: "Dev".into(),
+            time_ms: 10,
+        }];
+        shell.diff.pull_request = Some(PullRequest {
+            url: "https://github.com/example/repo/pull/42".into(),
+            number: Some(42),
+            state: Some("OPEN".into()),
+            title: Some("Add feature".into()),
+        });
+        let diff = Diff {
+            from: Some("111".into()),
+            to: None,
+            files: vec![FileDiff {
+                path: "src/lib.rs".into(),
+                old_path: None,
+                change: FileChange::Modified,
+                binary: false,
+                additions: 1,
+                deletions: 1,
+                hunks: vec![DiffHunk {
+                    header: "@@ -1,2 +1,2 @@".into(),
+                    old_start: 1,
+                    old_lines: 2,
+                    new_start: 1,
+                    new_lines: 2,
+                    lines: vec![
+                        DiffLine {
+                            kind: DiffLineKind::Removed,
+                            old_line: Some(1),
+                            new_line: None,
+                            text: "old".into(),
+                        },
+                        DiffLine {
+                            kind: DiffLineKind::Added,
+                            old_line: None,
+                            new_line: Some(1),
+                            text: "new".into(),
+                        },
+                    ],
+                }],
+                truncated: false,
+            }],
+            additions: 1,
+            deletions: 1,
+            truncated: false,
+        };
+        shell.diff.file_summary = Some(diff.clone());
+        shell.diff.full_diff = Some(diff);
+        shell.sync(window, cx);
+    });
+    cx.run_until_parked();
+}

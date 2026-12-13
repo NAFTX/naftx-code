@@ -9,7 +9,7 @@ use gpui::{
 };
 use naftx_protocol::client::{Client, ClientError};
 use naftx_protocol::{
-    AgentKind, Message, ProjectInspection, ProjectUntrustedError, ServerEvent, Session,
+    AgentKind, DiffTarget, Message, ProjectInspection, ProjectUntrustedError, ServerEvent, Session,
     SessionInterface,
 };
 use naftx_terminal_view::{TerminalEvent, TerminalView};
@@ -88,6 +88,8 @@ pub struct Shell {
     pub sidebar_open: bool,
     pub diff_open: bool,
     pub terminal_open: bool,
+    /// Right diff panel state and git controls.
+    pub diff: views::diff::DiffPanelState,
     /// Terminal tabs by session id, kept alive when the drawer is hidden.
     pub terminals: HashMap<String, TerminalTab>,
     /// Preserves creation order of terminal tabs.
@@ -151,6 +153,7 @@ impl Shell {
             sidebar_open: true,
             diff_open: false,
             terminal_open: false,
+            diff: views::diff::DiffPanelState::new(cx),
             terminals: HashMap::new(),
             terminal_order: Vec::new(),
             active_terminal: HashMap::new(),
@@ -229,6 +232,13 @@ impl Shell {
         }
         self.shown_messages = after;
         self.shown_live = live;
+        let thread_changed = self.diff.thread_id != self.state.selected;
+        if thread_changed {
+            self.diff.reset_for_thread(self.state.selected.clone());
+            if self.diff_open {
+                self.refresh_diff(window, cx);
+            }
+        }
         cx.notify();
     }
 
@@ -705,10 +715,316 @@ impl Shell {
     pub fn toggle_diff_panel(
         &mut self,
         _: &ToggleDiffPanel,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.diff_open = !self.diff_open;
+        if self.diff_open {
+            self.diff.reset_for_thread(self.state.selected.clone());
+            self.refresh_diff(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn refresh_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(thread_id) = self.state.selected.clone() else {
+            return;
+        };
+        self.diff.error = None;
+        self.fetch_diff_target(window, cx);
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let target_thread = thread_id.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let tid = target_thread.clone();
+            let result = cx
+                .background_spawn(async move {
+                    let status = client.git_status(&tid)?;
+                    let turns = client.turns(&tid).unwrap_or_default();
+                    let commits = client.commits(&tid).unwrap_or_default();
+                    let pr = client.pull_request(&tid).ok().flatten();
+                    Ok::<_, ClientError>((status, turns, commits, pr))
+                })
+                .await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                if this.state.selected.as_deref() != Some(thread_id.as_str()) {
+                    return;
+                }
+                match result {
+                    Ok((status, turns, commits, pr)) => {
+                        this.diff.status = Some(status);
+                        this.diff.turns = turns;
+                        this.diff.commits = commits;
+                        this.diff.pull_request = pr;
+                    }
+                    Err(err) => {
+                        this.diff.error = Some(views::diff::GitApiError::from_client_error(&err));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn select_diff_target(
+        &mut self,
+        target: DiffTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.diff.target = target;
+        self.diff.selected_file = None;
+        self.diff.confirm_revert_turn = None;
+        self.diff.error = None;
+        self.fetch_diff_target(window, cx);
+        cx.notify();
+    }
+
+    pub fn fetch_diff_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(thread_id) = self.state.selected.clone() else {
+            return;
+        };
+        let target = self.diff.target.clone();
+        self.diff.fetch_seq = self.diff.fetch_seq.wrapping_add(1);
+        let seq = self.diff.fetch_seq;
+        self.diff.loading = true;
+        self.diff.file_summary = None;
+        self.diff.full_diff = None;
+        #[cfg(test)]
+        {
+            self.diff
+                .requested_targets
+                .push((thread_id.clone(), target.clone(), true));
+            self.diff
+                .requested_targets
+                .push((thread_id.clone(), target.clone(), false));
+        }
+        let Some(client) = self.client.clone() else {
+            self.diff.loading = false;
+            return;
+        };
+
+        // Phase 1: fast file list with +/- counts (`files_only = true`).
+        let client_files = client.clone();
+        let tid_files = thread_id.clone();
+        let target_files = target.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let summary = cx
+                .background_spawn(async move { client_files.diff(&tid_files, &target_files, true) })
+                .await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                if this.diff.fetch_seq != seq {
+                    return;
+                }
+                match summary {
+                    Ok(diff) => this.diff.file_summary = Some(diff),
+                    Err(err) => {
+                        this.diff.error = Some(views::diff::GitApiError::from_client_error(&err));
+                        this.diff.loading = false;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+
+        // Phase 2: full diff with hunks (`files_only = false`).
+        cx.spawn_in(window, async move |this, cx| {
+            let full = cx
+                .background_spawn(async move { client.diff(&thread_id, &target, false) })
+                .await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                if this.diff.fetch_seq != seq {
+                    return;
+                }
+                this.diff.loading = false;
+                match full {
+                    Ok(diff) => this.diff.full_diff = Some(diff),
+                    Err(err) => {
+                        this.diff.error = Some(views::diff::GitApiError::from_client_error(&err));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn git_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(thread_id) = self.state.selected.clone() else {
+            return;
+        };
+        let message = self.diff.commit_input.read(cx).value().trim().to_owned();
+        if message.is_empty() || self.diff.committing {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.diff.committing = true;
+        self.diff.error = None;
+        self.diff.push_note = None;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { client.commit(&thread_id, &message) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.diff.committing = false;
+                match result {
+                    Ok(_) => {
+                        this.diff
+                            .commit_input
+                            .update(cx, |input, cx| input.clear_for_send(window, cx));
+                        this.diff.commit_open = false;
+                        this.refresh_diff(window, cx);
+                    }
+                    Err(err) => {
+                        this.diff.error = Some(views::diff::GitApiError::from_client_error(&err));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn git_push(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(thread_id) = self.state.selected.clone() else {
+            return;
+        };
+        if self.diff.pushing {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.diff.pushing = true;
+        self.diff.error = None;
+        self.diff.push_note = None;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { client.push(&thread_id) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.diff.pushing = false;
+                match result {
+                    Ok(pushed) => {
+                        this.diff.push_note =
+                            Some(format!("Pushed {} to {}", pushed.branch, pushed.remote));
+                        this.refresh_diff(window, cx);
+                    }
+                    Err(err) => {
+                        this.diff.error = Some(views::diff::GitApiError::from_client_error(&err));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn git_create_pr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(thread_id) = self.state.selected.clone() else {
+            return;
+        };
+        let title = self.diff.pr_title_input.read(cx).value().trim().to_owned();
+        let body = self.diff.pr_body_input.read(cx).value().to_owned();
+        if title.is_empty() || self.diff.creating_pr {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.diff.creating_pr = true;
+        self.diff.error = None;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(
+                    async move { client.create_pull_request(&thread_id, &title, &body) },
+                )
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.diff.creating_pr = false;
+                match result {
+                    Ok(pr) => {
+                        this.diff.pull_request = Some(pr);
+                        this.diff
+                            .pr_title_input
+                            .update(cx, |input, cx| input.clear_for_send(window, cx));
+                        this.diff
+                            .pr_body_input
+                            .update(cx, |input, cx| input.clear_for_send(window, cx));
+                        this.diff.pr_open = false;
+                    }
+                    Err(err) => {
+                        this.diff.error = Some(views::diff::GitApiError::from_client_error(&err));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn request_revert_turn(&mut self, turn: u32, cx: &mut Context<Self>) {
+        let busy = self
+            .state
+            .selected
+            .as_deref()
+            .is_some_and(|id| self.state.agent_busy(id));
+        if busy || self.diff.reverting {
+            return;
+        }
+        self.diff.confirm_revert_turn = Some(turn);
+        cx.notify();
+    }
+
+    pub fn cancel_revert_turn(&mut self, cx: &mut Context<Self>) {
+        self.diff.confirm_revert_turn = None;
+        cx.notify();
+    }
+
+    pub fn confirm_revert_turn_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(turn) = self.diff.confirm_revert_turn.take() else {
+            return;
+        };
+        let Some(thread_id) = self.state.selected.clone() else {
+            return;
+        };
+        if self.state.agent_busy(&thread_id) || self.diff.reverting {
+            cx.notify();
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            cx.notify();
+            return;
+        };
+        self.diff.reverting = true;
+        self.diff.error = None;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { client.revert_turn(&thread_id, turn) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.diff.reverting = false;
+                match result {
+                    Ok(status) => {
+                        this.diff.status = Some(status);
+                        this.refresh_diff(window, cx);
+                    }
+                    Err(err) => {
+                        this.diff.error = Some(views::diff::GitApiError::from_client_error(&err));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -759,6 +1075,25 @@ impl Shell {
             ServerEvent::SessionExited { session_id, .. } => {
                 if let Some(tab) = self.terminals.get_mut(session_id) {
                     tab.exited = true;
+                }
+            }
+            ServerEvent::GitChanged { thread_id } => {
+                if self.state.selected.as_deref() == Some(thread_id.as_str()) && self.diff_open {
+                    self.refresh_diff(window, cx);
+                }
+            }
+            ServerEvent::GitCheckpoint { checkpoint }
+                if self.state.selected.as_deref() == Some(checkpoint.thread_id.as_str()) =>
+            {
+                let turn = checkpoint.turn;
+                self.diff.upsert_checkpoint(checkpoint.clone());
+                let viewing_turn = matches!(
+                    self.diff.target,
+                    DiffTarget::LatestTurn | DiffTarget::Turn { .. }
+                ) && (self.diff.target == DiffTarget::LatestTurn
+                    || self.diff.target == DiffTarget::Turn { turn });
+                if self.diff_open && viewing_turn {
+                    self.fetch_diff_target(window, cx);
                 }
             }
             _ => {}
@@ -1099,7 +1434,7 @@ impl Render for Shell {
         let drawer = self
             .terminal_open
             .then(|| views::terminal_drawer::pane(self, cx));
-        let inspector = self.diff_open.then(|| views::inspector::pane(self, cx));
+        let diff_panel = self.diff_open.then(|| views::diff::pane(self, cx));
         let prompt = self
             .state
             .needs_privacy_prompt()
@@ -1131,7 +1466,7 @@ impl Render for Shell {
             .text_color(theme::color(theme::TEXT))
             .children(sidebar)
             .child(center)
-            .children(inspector)
+            .children(diff_panel)
             .children(trust)
             .children(prompt)
     }
