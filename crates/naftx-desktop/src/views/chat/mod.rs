@@ -5,6 +5,8 @@ pub mod composer_bar;
 pub mod header;
 pub mod message;
 pub mod plan;
+#[cfg(test)]
+mod tests;
 pub mod tool_card;
 
 use std::collections::{HashMap, HashSet};
