@@ -101,6 +101,10 @@ fn a_turn_is_checkpointed_diffed_reverted_committed_and_pushed() {
     assert_eq!(status, 404, "no worktree before the agent starts");
 
     let mut events = client.subscribe().unwrap();
+    // A missing event fails the test instead of hanging it.
+    events
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
     let session = client
         .start_session(&thread.id, AgentKind::Claude, 0, 0)
         .unwrap();

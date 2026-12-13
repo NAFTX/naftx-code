@@ -6,7 +6,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use naftx_core::agent::fake::FakeAgent;
-use naftx_protocol::client::{Client, ClientError, connect_local};
+use naftx_protocol::client::{Client, ClientError, EventStream, connect_local};
 use naftx_protocol::discovery::DaemonFile;
 use naftx_protocol::server::Daemon;
 use naftx_protocol::{
@@ -14,6 +14,15 @@ use naftx_protocol::{
     PermissionMode, Provider, Role, ServerEvent, SessionInterface, ToolContent, ToolKind,
     TurnOutcome, UpdateThreadMode,
 };
+
+/// Waits at most 20 s for each event, so a missing one fails the test
+/// instead of hanging it.
+fn timed(mut events: EventStream) -> EventStream {
+    events
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    events
+}
 
 struct TestDaemon {
     home: tempfile::TempDir,
@@ -172,7 +181,7 @@ fn privacy_choice_is_persisted_by_the_daemon() {
 #[test]
 fn messages_are_streamed_then_hard_deleted() {
     let daemon = TestDaemon::start();
-    let mut events = daemon.client.subscribe().unwrap();
+    let mut events = daemon.client.subscribe().map(timed).unwrap();
     let thread = daemon.client.create_thread("", daemon.project()).unwrap();
     let message = daemon
         .client
@@ -219,7 +228,7 @@ fn runs_an_agent_in_an_isolated_worktree() {
     let daemon = TestDaemon::start();
     daemon.client.trust_project(daemon.project()).unwrap();
     let thread = daemon.client.create_thread("", daemon.project()).unwrap();
-    let mut events = daemon.client.subscribe().unwrap();
+    let mut events = daemon.client.subscribe().map(timed).unwrap();
     let (program, args) = if cfg!(windows) {
         (
             "cmd.exe",
@@ -281,7 +290,7 @@ fn a_paired_device_drives_an_agent_and_approves_its_actions() {
     daemon.client.trust_project(daemon.project()).unwrap();
     let (device, _) = daemon.pair();
     let thread = daemon.client.create_thread("", daemon.project()).unwrap();
-    let mut events = daemon.client.subscribe().unwrap();
+    let mut events = daemon.client.subscribe().map(timed).unwrap();
 
     let session = device
         .start_session(&thread.id, AgentKind::Claude, 0, 0)
@@ -391,7 +400,7 @@ fn a_thread_moves_between_agents_and_keeps_its_choices() {
     assert_eq!(project.effective, PermissionMode::Supervised);
     let thread = daemon.client.create_thread("", daemon.project()).unwrap();
     assert_eq!(thread.permission_mode, PermissionMode::Supervised);
-    let mut events = daemon.client.subscribe().unwrap();
+    let mut events = daemon.client.subscribe().map(timed).unwrap();
 
     let claude = device
         .start_session(&thread.id, AgentKind::Claude, 0, 0)
@@ -511,7 +520,7 @@ fn a_managed_daemon_stops_only_when_the_last_app_leaves() {
     let _phone = device.subscribe().unwrap();
     assert_eq!(status(device.leave()), 403);
     let first = daemon.client.subscribe().unwrap();
-    let mut second = daemon.client.subscribe().unwrap();
+    let mut second = daemon.client.subscribe().map(timed).unwrap();
     // An agent in the middle of a reply must not keep it running either.
     daemon.client.trust_project(daemon.project()).unwrap();
     let thread = daemon.client.create_thread("", daemon.project()).unwrap();
@@ -592,7 +601,7 @@ fn untrusted_projects_require_local_trust_before_starting_agents() {
     .unwrap();
 
     let thread = daemon.client.create_thread("", daemon.project()).unwrap();
-    let mut events = daemon.client.subscribe().unwrap();
+    let mut events = daemon.client.subscribe().map(timed).unwrap();
 
     // Starting Claude on an untrusted project fails with `project_untrusted` + inspection.
     let err = daemon
