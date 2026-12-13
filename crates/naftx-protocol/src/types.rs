@@ -47,7 +47,7 @@ pub struct CreateThread {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadDeletion {
     pub thread_id: String,
-    /// A worktree left on disk, normally because it has uncommitted work.
+    /// Path retained by older daemons or when cleanup could not be scheduled.
     pub worktree_retained: Option<String>,
     /// The agent could not be made to erase its own transcript of the thread.
     pub agent_history_retained: bool,

@@ -248,9 +248,18 @@ fn runs_an_agent_in_an_isolated_worktree() {
     );
     assert!(!daemon.project.path().join("marker.txt").exists());
 
-    // The agent left uncommitted work, so deletion keeps the worktree.
     let deletion = daemon.client.delete_thread(&thread.id).unwrap();
-    assert!(deletion.worktree_retained.is_some());
+    assert_eq!(deletion.worktree_retained, None);
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        assert!(Instant::now() < deadline, "Git cleanup did not finish");
+        if let ServerEvent::GitChanged { thread_id } = events.next_event().unwrap()
+            && thread_id == thread.id
+        {
+            break;
+        }
+    }
+    assert!(!Path::new(&session.worktree_path).exists());
 }
 
 #[test]

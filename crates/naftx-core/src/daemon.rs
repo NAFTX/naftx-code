@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::broadcast;
@@ -61,8 +62,7 @@ pub enum EngineEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadDeletion {
-    /// Set when the thread's worktree was left on disk, normally because it
-    /// holds uncommitted work.
+    /// Path retained by older daemons or when cleanup could not be scheduled.
     pub worktree_retained: Option<PathBuf>,
     /// The agent could not be made to erase its own transcript of the thread.
     pub agent_history_retained: bool,
@@ -77,6 +77,7 @@ pub struct Engine {
     turns: Arc<git::TurnCheckpoints>,
     /// Serializes agent operations with rewinding or deleting their thread.
     thread_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    git_cleanups: Mutex<Vec<JoinHandle<()>>>,
     events: broadcast::Sender<EngineEvent>,
 }
 
@@ -168,6 +169,7 @@ impl Engine {
             agents,
             turns,
             thread_locks: Mutex::default(),
+            git_cleanups: Mutex::default(),
             events,
         })
     }
@@ -265,7 +267,7 @@ impl Engine {
     }
 
     /// Stops the thread's agents, asks them to erase their transcripts,
-    /// hard-deletes its records and removes its worktree if that loses no work.
+    /// hard-deletes its records and schedules removal of its Git data.
     pub fn delete_thread(&self, id: &str) -> Result<ThreadDeletion> {
         let lock = self.thread_lock(id);
         let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -285,15 +287,12 @@ impl Engine {
         self.emit(EngineEvent::ThreadDeleted {
             thread_id: id.to_owned(),
         });
-        let project = Path::new(&thread.project_path);
-        if let Err(err) = crate::git::delete_thread_refs(project, id) {
-            eprintln!("naftxd: checkpoints of a deleted thread were kept: {err}");
-        }
-
-        let worktrees = self.worktrees_dir();
-        let removed = worktree::remove_if_clean(Path::new(&thread.project_path), &worktrees, id);
+        let worktree_retained = self.schedule_git_cleanup(thread).err().map(|err| {
+            eprintln!("naftxd: could not schedule Git cleanup for deleted thread {id}: {err}");
+            self.worktrees_dir().join(id)
+        });
         Ok(ThreadDeletion {
-            worktree_retained: removed.err().map(|_| worktrees.join(id)),
+            worktree_retained,
             agent_history_retained,
         })
     }
@@ -338,6 +337,8 @@ impl Engine {
         size: TerminalSize,
     ) -> Result<SessionInfo> {
         require_text("program", &command.program, MAX_TITLE_BYTES)?;
+        let lock = self.thread_lock(thread_id);
+        let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         let (thread_id, worktree) = self.trusted_worktree_for(thread_id)?;
         self.sessions.spawn(&thread_id, command, &worktree, size)
     }
@@ -533,10 +534,19 @@ impl Engine {
         Ok(())
     }
 
-    /// Stops all agent processes.
+    /// Stops all agent processes and lets pending Git cleanups finish.
     pub fn shutdown(&self) {
         self.agents.stop_all();
         self.sessions.kill_all();
+        let cleanups = std::mem::take(
+            &mut *self
+                .git_cleanups
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for cleanup in cleanups {
+            let _ = cleanup.join();
+        }
     }
 }
 
@@ -595,20 +605,6 @@ mod tests {
             events.try_recv(),
             Ok(EngineEvent::ThreadDeleted { .. })
         ));
-    }
-
-    #[test]
-    fn deleting_a_thread_keeps_a_dirty_worktree() {
-        let (home, project, engine) = engine();
-        let thread = engine.create_thread("x", project.path()).unwrap();
-        let worktree =
-            worktree::ensure(project.path(), &home.path().join("worktrees"), &thread.id).unwrap();
-        std::fs::write(worktree.path.join("work.txt"), "unsaved").unwrap();
-
-        let deletion = engine.delete_thread(&thread.id).unwrap();
-
-        assert_eq!(deletion.worktree_retained, Some(worktree.path.clone()));
-        assert!(worktree.path.join("work.txt").is_file());
     }
 
     #[test]

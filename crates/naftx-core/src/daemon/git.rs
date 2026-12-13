@@ -9,9 +9,9 @@ use tokio::sync::broadcast;
 
 use super::{Engine, EngineEvent, MAX_BODY_BYTES, MAX_TITLE_BYTES, now_ms, require_text};
 use crate::agent::{AgentChange, AgentEvent};
-use crate::db::{Db, TurnRecord};
+use crate::db::{Db, ThreadRecord, TurnRecord};
 use crate::git::{self, BranchStatus, CommitInfo, Diff, PullRequest, PushOutcome};
-use crate::{CoreError, Result};
+use crate::{CoreError, Result, worktree};
 
 /// What to compare.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +130,33 @@ fn is_commit_id(id: &str) -> bool {
 }
 
 impl Engine {
+    pub(super) fn schedule_git_cleanup(&self, thread: ThreadRecord) -> std::io::Result<()> {
+        let worktrees = self.worktrees_dir();
+        let events = self.events.clone();
+        let mut cleanups = self
+            .git_cleanups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cleanups.retain(|cleanup| !cleanup.is_finished());
+        let cleanup = std::thread::Builder::new()
+            .name("naftx-git-cleanup".into())
+            .spawn(move || {
+                let project = PathBuf::from(thread.project_path);
+                let project = worktree::source_project(&project).unwrap_or(project);
+                if let Err(err) = cleanup_thread_git(&project, &worktrees, &thread.id) {
+                    eprintln!(
+                        "naftxd: Git cleanup for deleted thread {} failed: {err}",
+                        thread.id
+                    );
+                }
+                let _ = events.send(EngineEvent::GitChanged {
+                    thread_id: thread.id,
+                });
+            })?;
+        cleanups.push(cleanup);
+        Ok(())
+    }
+
     /// The thread's worktree, which must already exist.
     fn existing_worktree(&self, thread_id: &str) -> Result<(String, PathBuf)> {
         let thread = self.db.thread(thread_id)?;
@@ -351,6 +378,24 @@ impl Engine {
     }
 }
 
+fn cleanup_thread_git(project: &Path, worktrees: &Path, thread_id: &str) -> Result<()> {
+    let repo = match Repository::discover(project) {
+        Ok(repo) => repo,
+        Err(err) if err.code() == git2::ErrorCode::NotFound => {
+            return worktree::remove_thread(None, worktrees, thread_id);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    if let Err(err) = worktree::remove_thread(Some(&repo), worktrees, thread_id) {
+        eprintln!("naftxd: worktree or branch of deleted thread {thread_id} was kept: {err}");
+    }
+    if let Err(err) = git::delete_thread_refs(project, thread_id) {
+        eprintln!("naftxd: checkpoints of deleted thread {thread_id} were kept: {err}");
+    }
+    git::remote::prune_unreachable(repo.workdir().unwrap_or(project))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -497,7 +542,7 @@ mod tests {
             std::fs::read(worktree.join("edit.txt")).unwrap(),
             b"before turn two"
         );
-        assert_eq!(engine.turns(&thread).unwrap(), [first.clone()]);
+        assert_eq!(engine.turns(&thread).unwrap(), std::slice::from_ref(&first));
         assert_eq!(engine.messages(&thread).unwrap(), kept);
         assert!(engine.list_sessions().is_empty());
         let mut deleted = std::collections::BTreeSet::new();
@@ -525,5 +570,87 @@ mod tests {
         assert_ne!(fresh.id, session.id);
         assert_eq!(fake.received("session/new").len(), 2);
         assert!(fake.received("session/load").is_empty());
+    }
+
+    #[test]
+    fn deleting_a_thread_purges_its_dirty_worktree_branch_checkpoints_and_rows() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        init_repo(project.path());
+        let repo = Repository::open(project.path()).unwrap();
+        let mut config = repo.config().unwrap();
+        config.set_str("user.name", "Test").unwrap();
+        config
+            .set_str("user.email", "test@example.invalid")
+            .unwrap();
+        let engine = Engine::open_with(home.path(), Arc::new(FakeAgent::default())).unwrap();
+        engine.trust_project(project.path()).unwrap();
+        let mut events = engine.subscribe();
+        let thread = engine.create_thread("t", project.path()).unwrap().id;
+        let session = engine.start_agent(&thread).unwrap();
+        let worktree = PathBuf::from(&session.worktree_path);
+        std::fs::write(worktree.join("committed.txt"), "own commit").unwrap();
+        let branch_commit = engine.git_commit(&thread, "Thread commit").unwrap();
+        std::fs::write(worktree.join("uncommitted.txt"), "dirty worktree").unwrap();
+        engine.prompt_agent(&session.id, "finish").unwrap();
+        let checkpoint = checkpoint(&mut events, true);
+        assert!(!engine.db.messages(&thread).unwrap().is_empty());
+        assert!(!engine.db.agent_sessions(&thread).unwrap().is_empty());
+
+        assert_eq!(
+            engine.delete_thread(&thread).unwrap().worktree_retained,
+            None
+        );
+        assert!(matches!(
+            engine.db.thread(&thread),
+            Err(CoreError::NotFound("thread"))
+        ));
+        assert!(engine.db.messages(&thread).unwrap().is_empty());
+        assert!(engine.db.turns(&thread).unwrap().is_empty());
+        assert!(engine.db.agent_sessions(&thread).unwrap().is_empty());
+        assert!(engine.list_sessions().is_empty());
+        let deadline = Instant::now() + Duration::from_secs(40);
+        let mut thread_deleted = false;
+        loop {
+            match events.try_recv() {
+                Ok(EngineEvent::ThreadDeleted { thread_id }) if thread_id == thread => {
+                    thread_deleted = true;
+                }
+                Ok(EngineEvent::GitChanged { thread_id })
+                    if thread_id == thread && thread_deleted =>
+                {
+                    break;
+                }
+                Ok(_) => {}
+                Err(broadcast::error::TryRecvError::Empty) => {
+                    assert!(Instant::now() < deadline, "Git cleanup did not finish");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => panic!("{err}"),
+            }
+        }
+        assert!(!worktree.exists());
+        let repo = Repository::open(project.path()).unwrap();
+        assert!(repo.find_worktree(&format!("naftx-{thread}")).is_err());
+        assert!(
+            repo.find_reference(&format!("refs/heads/naftx/{thread}"))
+                .is_err()
+        );
+        assert_eq!(
+            repo.references_glob(&format!("refs/naftx/checkpoints/{thread}/*"))
+                .unwrap()
+                .count(),
+            0
+        );
+        if git::remote::have("git") {
+            for commit in [
+                branch_commit.id,
+                checkpoint.start_commit,
+                checkpoint.end_commit.unwrap(),
+            ] {
+                assert!(repo.find_commit(Oid::from_str(&commit).unwrap()).is_err());
+            }
+            assert!(repo.head().unwrap().peel_to_commit().is_ok());
+        }
     }
 }
