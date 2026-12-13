@@ -29,18 +29,21 @@ use crate::{CoreError, Result};
 const MAX_REPLY_BYTES: usize = 512 * 1024;
 /// Reasoning past this is not shown.
 const MAX_THOUGHT_BYTES: usize = 256 * 1024;
-const MAX_TITLE_CHARS: usize = 500;
-const MAX_DETAIL_CHARS: usize = 8000;
+pub(super) const MAX_TITLE_CHARS: usize = 500;
+pub(super) const MAX_DETAIL_CHARS: usize = 8000;
 /// Each text or side of a diff a tool call shows.
-const MAX_CONTENT_CHARS: usize = 32_000;
-const MAX_CONTENT_ITEMS: usize = 20;
-const MAX_LOCATIONS: usize = 50;
+pub(super) const MAX_CONTENT_CHARS: usize = 32_000;
+pub(super) const MAX_CONTENT_ITEMS: usize = 20;
+pub(super) const MAX_LOCATIONS: usize = 50;
 
 pub(super) struct Shared {
+    pub(super) interrupt: tokio::sync::Notify,
     inner: Mutex<Inner>,
     sink: Sink,
     agent: AgentKind,
 }
+
+type Answer = Box<dyn FnOnce(Option<String>) + Send>;
 
 #[derive(Default)]
 struct Inner {
@@ -48,7 +51,8 @@ struct Inner {
     /// Set once the agent session is open.
     link: Option<(ConnectionTo<Agent>, SessionId)>,
     /// Approval requests the agent is waiting on, by our request id.
-    pending: HashMap<String, Responder<RequestPermissionResponse>>,
+    pending: HashMap<String, Answer>,
+    turn_model: Option<String>,
     /// What each tool call of this turn is about to do, by tool call id.
     details: HashMap<String, String>,
     message_id: Option<MessageId>,
@@ -57,7 +61,7 @@ struct Inner {
     stopping: bool,
 }
 
-fn shorten(text: &str, max: usize) -> String {
+pub(super) fn shorten(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((end, _)) => format!("{}… (shortened)", &text[..end]),
         None => text.to_owned(),
@@ -119,7 +123,7 @@ fn tool_content(content: &[ToolCallContent]) -> Vec<ToolContent> {
 }
 
 /// The command a tool call runs, or else its arguments.
-fn summarize_input(input: Option<&serde_json::Value>) -> Option<String> {
+pub(super) fn summarize_input(input: Option<&serde_json::Value>) -> Option<String> {
     let input = input?;
     if let Some(command) = input.get("command").and_then(serde_json::Value::as_str) {
         return Some(shorten(command, MAX_DETAIL_CHARS));
@@ -236,6 +240,7 @@ impl Shared {
             ..AgentState::default()
         };
         Self {
+            interrupt: Default::default(),
             inner: Mutex::new(Inner {
                 state,
                 ..Inner::default()
@@ -262,7 +267,10 @@ impl Shared {
 
     fn save(&self, inner: &Inner, role: Role, body: String) {
         let model = match role {
-            Role::Agent => inner.state.settings.model().map(str::to_owned),
+            Role::Agent => inner
+                .turn_model
+                .clone()
+                .or_else(|| inner.state.settings.model().map(str::to_owned)),
             _ => None,
         };
         (self.sink)(AgentEvent::Message {
@@ -324,7 +332,7 @@ impl Shared {
     fn dismiss_pending(&self, inner: &mut Inner) {
         let pending: Vec<_> = inner.pending.drain().collect();
         for (request_id, responder) in pending {
-            answer(responder, RequestPermissionOutcome::Cancelled);
+            responder(None);
             self.publish(inner, AgentChange::PermissionResolved { request_id });
         }
     }
@@ -339,6 +347,50 @@ impl Shared {
         inner.link = Some((connection, session));
         inner.state.settings = controls.settings.clone();
         inner.controls = controls;
+    }
+
+    pub(super) fn codex_connected(&self, settings: AgentSettings) {
+        let mut inner = self.lock();
+        inner.controls.settings = settings.clone();
+        inner.state.settings = settings;
+    }
+
+    pub(super) fn cancelling(&self) -> bool {
+        self.lock().cancelling
+    }
+
+    pub(super) fn ask(&self, prompt: PermissionPrompt, answer: Answer) {
+        let mut inner = self.lock();
+        if inner.cancelling || inner.stopping || !inner.state.busy {
+            return answer(None);
+        }
+        inner.pending.insert(prompt.id.clone(), answer);
+        self.publish(&mut inner, AgentChange::PermissionRequested(prompt));
+    }
+
+    pub(super) fn resolved(&self, request_id: String) {
+        let mut inner = self.lock();
+        if inner.pending.remove(&request_id).is_some() {
+            self.publish(&mut inner, AgentChange::PermissionResolved { request_id });
+        }
+    }
+
+    pub(super) fn codex_update(&self, change: AgentChange) {
+        let mut inner = self.lock();
+        match change {
+            AgentChange::Tool(tool) => {
+                self.commit(&mut inner);
+                self.tool_changed(&mut inner, tool);
+            }
+            AgentChange::Thought(_) if inner.state.thought.len() >= MAX_THOUGHT_BYTES => (),
+            AgentChange::TextCommitted => self.commit(&mut inner),
+            _ => {
+                self.publish(&mut inner, change);
+                if inner.state.text.len() >= MAX_REPLY_BYTES {
+                    self.commit(&mut inner);
+                }
+            }
+        }
     }
 
     pub(super) fn snapshot(&self) -> AgentState {
@@ -505,7 +557,17 @@ impl Shared {
             detail,
             choices,
         };
-        inner.pending.insert(prompt.id.clone(), responder);
+        inner.pending.insert(
+            prompt.id.clone(),
+            Box::new(move |choice| {
+                let outcome = choice
+                    .map(|id| {
+                        RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(id))
+                    })
+                    .unwrap_or(RequestPermissionOutcome::Cancelled);
+                answer(responder, outcome);
+            }),
+        );
         self.publish(&mut inner, AgentChange::PermissionRequested(prompt));
     }
 
@@ -524,8 +586,7 @@ impl Shared {
             .pending
             .remove(request_id)
             .ok_or(CoreError::NotFound("approval request"))?;
-        let selected = SelectedPermissionOutcome::new(choice_id.to_owned());
-        answer(responder, RequestPermissionOutcome::Selected(selected));
+        responder(Some(choice_id.to_owned()));
         let request_id = request_id.to_owned();
         self.publish(&mut inner, AgentChange::PermissionResolved { request_id });
         Ok(())
@@ -543,6 +604,9 @@ impl Shared {
         let recorded = record()?;
         inner.cancelling = false;
         inner.details.clear();
+        inner.turn_model = (self.agent == AgentKind::Codex)
+            .then(|| inner.state.settings.model().map(str::to_owned))
+            .flatten();
         inner.message_id = None;
         self.publish(&mut inner, AgentChange::TurnStarted);
         Ok(recorded)
@@ -556,6 +620,9 @@ impl Shared {
         }
         inner.cancelling = inner.state.busy;
         self.dismiss_pending(&mut inner);
+        if self.agent == AgentKind::Codex {
+            self.interrupt.notify_one();
+        }
         if let Some((connection, session)) = &inner.link {
             let _ = connection.send_notification(CancelNotification::new(session.clone()));
         }
@@ -593,7 +660,10 @@ impl Shared {
             (self.sink)(AgentEvent::Turn {
                 thread_id: inner.state.thread_id.clone(),
                 agent: self.agent,
-                model: inner.state.settings.model().map(str::to_owned),
+                model: inner
+                    .turn_model
+                    .clone()
+                    .or_else(|| inner.state.settings.model().map(str::to_owned)),
                 record,
             });
         }

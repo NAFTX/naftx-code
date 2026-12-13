@@ -53,10 +53,9 @@ jobs:
             cp "target/release/$binary$suffix" "dist/$name/"
           done
           cp LICENSE "dist/$name/"
-          # The Claude and Codex adapters, pinned and checksummed, ship beside
+          # The pinned, checksummed Claude adapter ships beside
           # naftxd.
           scripts/fetch-claude-adapter.sh "dist/$name"
-          scripts/fetch-codex-adapter.sh "dist/$name"
           cp -r third-party "dist/$name/"
           cd dist
           if [ "$RUNNER_OS" = Windows ]; then

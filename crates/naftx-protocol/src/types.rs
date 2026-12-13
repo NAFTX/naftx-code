@@ -92,7 +92,7 @@ pub enum AgentKind {
     /// thread runs one agent at a time: starting another hands the thread
     /// over to it.
     Claude,
-    /// Driven over ACP, like Claude.
+    /// Driven by the installed Codex app-server over stdio.
     Codex,
     /// An arbitrary program. Accepted only from clients on the daemon's machine.
     Custom { program: String, args: Vec<String> },

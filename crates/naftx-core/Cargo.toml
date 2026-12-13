@@ -13,7 +13,7 @@ publish.workspace = true
 workspace = true
 
 [features]
-# A scripted stand-in for the Claude adapter, for tests in other crates.
+# Scripted Claude and Codex peers, for tests in other crates.
 test-support = []
 
 [dependencies]

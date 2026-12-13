@@ -21,6 +21,13 @@ You also need Claude Code installed and signed in (`claude auth login`). Set
 `NAFTX_CLAUDE_ADAPTER` or `CLAUDE_CODE_EXECUTABLE` to use other copies. Tests
 use a scripted agent and need neither.
 
+## Running Codex from a source build
+
+Install the Codex CLI on PATH and sign in with `codex login`. The daemon
+launches `codex app-server` over stdio in the trusted project?s worktree.
+The driver targets the [v2 schema from Codex 0.177.4](https://github.com/openai/codex/tree/rust-v0.177.4/codex-rs/app-server-protocol/schema/json).
+Tests use a scripted server and require no Codex installation or account.
+
 ## Change files
 
 A release happens only when there is a change file to release. If your pull

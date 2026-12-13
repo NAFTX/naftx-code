@@ -1,9 +1,4 @@
-//! A scripted stand-in for the shipped adapters, speaking raw ACP, so that
-//! tests never run a real agent.
-//!
-//! As Claude it offers its modes as a `mode` config option; as Codex it offers
-//! them the older way, through `modes` and `session/set_mode`. Both offer a
-//! `model` option.
+//! Scripted Claude ACP and Codex app-server peers. Tests never run real agents.
 //!
 //! The last block of the prompt picks the behaviour:
 //!
@@ -67,10 +62,18 @@ impl FakeAgent {
 
     /// The text of every prompt, each block joined by a blank line.
     pub fn prompts(&self) -> Vec<String> {
-        self.received("session/prompt")
+        self.log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
+            .filter(|m| m["method"] == "session/prompt" || m["method"] == "turn/start")
+            .map(|m| &m["params"])
             .map(|params| {
-                let blocks = params["prompt"].as_array().cloned().unwrap_or_default();
+                let blocks = params["prompt"]
+                    .as_array()
+                    .or_else(|| params["input"].as_array())
+                    .cloned()
+                    .unwrap_or_default();
                 let texts: Vec<&str> = blocks.iter().filter_map(|b| b["text"].as_str()).collect();
                 texts.join("\n\n")
             })
@@ -133,21 +136,16 @@ fn values(ids: &[&str]) -> Vec<Value> {
 
 /// The session's settings as the agent reports them.
 struct Settings {
-    agent: AgentKind,
     behaviour: Behaviour,
     mode: String,
     model: String,
 }
 
 impl Settings {
-    fn new(agent: AgentKind, behaviour: Behaviour) -> Self {
+    fn new(behaviour: Behaviour) -> Self {
         // Starts in its most permissive mode, as a user's own default might.
-        let mode = match agent {
-            AgentKind::Claude => "bypassPermissions",
-            AgentKind::Codex => "full-access",
-        };
+        let mode = "bypassPermissions";
         Self {
-            agent,
             behaviour,
             mode: mode.to_owned(),
             model: "small".to_owned(),
@@ -162,32 +160,14 @@ impl Settings {
         if self.behaviour == Behaviour::NeverAsks {
             return json!([model]);
         }
-        match self.agent {
-            AgentKind::Claude => json!([{
+        json!([{
                 "id": "mode", "name": "Mode", "category": "mode", "type": "select",
                 "currentValue": self.mode,
                 "options": values(&["default", "acceptEdits", "plan", "bypassPermissions"]),
-            }, model]),
-            AgentKind::Codex => json!([model]),
-        }
+            }, model])
     }
-
-    fn modes(&self) -> Value {
-        match (self.agent, self.behaviour) {
-            (AgentKind::Codex, behaviour) if behaviour != Behaviour::NeverAsks => json!({
-                "currentModeId": self.mode,
-                "availableModes": [
-                    {"id": "read-only", "name": "Read Only"},
-                    {"id": "auto", "name": "Agent"},
-                    {"id": "full-access", "name": "Full Access"},
-                ],
-            }),
-            _ => Value::Null,
-        }
-    }
-
     fn session(&self) -> Value {
-        json!({"modes": self.modes(), "configOptions": self.options()})
+        json!({"configOptions":self.options()})
     }
 }
 
@@ -253,7 +233,10 @@ async fn run(
         out: to_daemon,
         session: String::new(),
     };
-    let mut settings = Settings::new(kind, agent.behaviour);
+    if kind == AgentKind::Codex {
+        return codex::run(agent, lines, peer).await;
+    }
+    let mut settings = Settings::new(agent.behaviour);
     // The prompt request still awaiting its answer.
     let mut turn: Option<Value> = None;
     while let Ok(Some(line)) = lines.next_line().await {
@@ -318,7 +301,11 @@ async fn run(
             }
             Some("session/delete") => peer.reply(&id, json!({})).await,
             Some("session/prompt") => {
-                let blocks = params["prompt"].as_array().cloned().unwrap_or_default();
+                let blocks = params["prompt"]
+                    .as_array()
+                    .or_else(|| params["input"].as_array())
+                    .cloned()
+                    .unwrap_or_default();
                 let text = blocks
                     .last()
                     .and_then(|block| block["text"].as_str())
@@ -430,3 +417,5 @@ async fn run(
         }
     }
 }
+
+mod codex;

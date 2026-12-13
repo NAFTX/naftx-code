@@ -1,5 +1,4 @@
-//! The agents NAFTX can drive over ACP, each through an adapter shipped beside
-//! `naftxd`.
+//! The agents NAFTX can drive.
 
 use std::fmt;
 

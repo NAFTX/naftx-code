@@ -1,8 +1,9 @@
-//! Agent sessions spoken to over ACP, as opposed to raw terminal sessions.
+//! Agent sessions spoken to over stdio, as opposed to raw terminal sessions.
 //!
 //! Each session has its own thread and single-threaded runtime, so the engine
 //! can stay synchronous.
 
+mod codex;
 mod connection;
 mod controls;
 #[cfg(any(test, feature = "test-support"))]
@@ -21,9 +22,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 pub use kind::AgentKind;
-pub use process::{
-    ADAPTER_ENV, AgentBackend, AgentConnection, AgentProcess, BundledAdapters, CODEX_ADAPTER_ENV,
-};
+pub use process::{ADAPTER_ENV, AgentBackend, AgentConnection, AgentProcess, BundledAdapters};
 pub use state::{
     AgentChange, AgentMode, AgentOption, AgentSettings, AgentState, AgentUpdate, ChoiceKind,
     ModePreset, OptionCategory, OptionValue, PermissionChoice, PermissionPrompt, PlanEntry,

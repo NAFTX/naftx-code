@@ -316,21 +316,25 @@ fn an_unused_session_leaves_no_history_to_erase() {
 }
 
 #[test]
-fn codex_runs_over_acp_and_asks_first() {
+fn codex_runs_over_app_server_and_asks_first() {
     let mut f = fixture(Behaviour::Normal);
     let info = f.engine.start_agent(&f.thread, AgentKind::Codex).unwrap();
     assert_eq!(info.program, "codex");
     assert_eq!(f.agent.received("connect")[0]["agent"], "codex");
-    // Its modes are not a config option, so they are set the older way.
-    assert_eq!(
-        f.agent.received("session/set_mode")[0]["modeId"],
-        "read-only"
-    );
+    let open = &f.agent.received("thread/start")[0];
+    assert_eq!(open["approvalPolicy"], "untrusted");
+    assert_eq!(open["approvalsReviewer"], "user");
+    assert_eq!(open["sandbox"], "workspace-write");
     let settings = f.engine.agent_state(&info.id).unwrap().settings;
     assert_eq!(settings.modes[0].preset, Some(ModePreset::Supervised));
 
     assert_eq!(f.turn(&info.id, "hi"), TurnOutcome::Completed);
     let reply = f.engine.messages(&f.thread).unwrap().pop().unwrap();
+    assert_eq!(reply.body, "Hello, world.");
+    assert_eq!(
+        f.agent.received("turn/start")[0]["approvalPolicy"],
+        "untrusted"
+    );
     assert_eq!(reply.agent, Some(AgentKind::Codex));
     assert_eq!(reply.model.as_deref(), Some("small"));
     assert_eq!(
@@ -528,6 +532,16 @@ fn switching_agents_hands_the_thread_over() {
     assert_eq!(f.turn(&claude, "back"), TurnOutcome::Completed);
     let sent = handoff(&f);
     assert!(sent.contains("[Codex (small)]\nHello, world."), "{sent}");
+    let codex = f.start_as(AgentKind::Codex);
+    assert!(f.agent.received("thread/resume").is_empty());
+    assert_eq!(f.turn(&codex, "continue"), TurnOutcome::Completed);
+    assert_eq!(
+        f.agent.received("turn/start")[1]["input"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     assert!(sent.contains("[Claude (small)]\nChanged it."), "{sent}");
     assert!(
         f.transcript()
@@ -560,4 +574,143 @@ fn deleted_messages_are_never_handed_over() {
     assert!(!sent.contains("Changed it."), "{sent}");
     assert!(!sent.contains("Edit src/lib.rs"), "{sent}");
     assert!(sent.contains("Hello, world."), "{sent}");
+}
+
+#[test]
+fn codex_streams_tools_thought_and_plan() {
+    let mut f = fixture(Behaviour::Normal);
+    let id = f.start_as(AgentKind::Codex);
+    assert_eq!(f.turn(&id, "tools"), TurnOutcome::Completed);
+    let state = f.engine.agent_state(&id).unwrap();
+    assert_eq!(state.thought, "Thinking");
+    assert_eq!(state.plan[0].status, PlanStatus::InProgress);
+    assert_eq!(state.tools.len(), 4);
+    assert!(
+        state
+            .tools
+            .iter()
+            .all(|t| t.status == ToolStatus::Completed)
+    );
+    assert_eq!(state.tools[0].content, [ToolContent::Text("ok".into())]);
+    assert_eq!(state.tools[0].locations[0].path, "Cargo.toml");
+    assert_eq!(
+        state.tools[1].content,
+        [ToolContent::Diff {
+            path: "lib.rs".into(),
+            old_text: Some("old\n".into()),
+            new_text: "new\n".into()
+        }]
+    );
+    assert_eq!(state.tools[2].title, "local / read");
+    assert_eq!(state.tools[3].kind, ToolKind::Search);
+}
+
+#[test]
+fn codex_waits_for_a_person_and_interrupts_without_closing() {
+    let mut f = fixture(Behaviour::Normal);
+    let id = f.start_as(AgentKind::Codex);
+    for (index, (action, choice)) in [
+        ("command", "accept"),
+        ("command", "decline"),
+        ("file", "acceptForSession"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        f.engine.prompt_agent(&id, action).unwrap();
+        let state = f.state_when(&id, |s| !s.permissions.is_empty());
+        let prompt = &state.permissions[0];
+        assert_eq!(prompt.choices.len(), 3);
+        assert!(prompt.detail.contains(if action == "file" {
+            "lib.rs"
+        } else {
+            "cargo check"
+        }));
+        assert!(
+            f.engine
+                .respond_permission(&id, &prompt.id, "invalid")
+                .is_err()
+        );
+        assert_eq!(f.agent.received("decision").len(), index);
+        f.engine
+            .respond_permission(&id, &prompt.id, choice)
+            .unwrap();
+        assert_eq!(f.turn_end(), TurnOutcome::Completed);
+        assert_eq!(f.agent.received("decision")[index]["decision"], choice);
+    }
+    f.engine.prompt_agent(&id, "wait").unwrap();
+    f.state_when(&id, |s| s.text == "working");
+    f.engine.set_agent_option(&id, "model", "large").unwrap();
+    f.engine.cancel_turn(&id).unwrap();
+    assert_eq!(f.turn_end(), TurnOutcome::Cancelled);
+    assert_eq!(f.agent.received("turn/interrupt")[0]["turnId"], "t");
+    assert_eq!(f.turn(&id, "hi"), TurnOutcome::Completed);
+    assert_eq!(
+        f.agent.received("turn/start").last().unwrap()["model"],
+        "large"
+    );
+}
+
+#[test]
+fn codex_restores_choices_after_supervised_resume_and_falls_back_to_handoff() {
+    let mut f = fixture(Behaviour::Normal);
+    let id = f.start_as(AgentKind::Codex);
+    f.engine.set_agent_option(&id, "model", "large").unwrap();
+    f.engine
+        .set_agent_option(&id, "thought_level", "high")
+        .unwrap();
+    for (mode, policy, sandbox) in [
+        ("auto", "on-request", "workspaceWrite"),
+        ("plan", "untrusted", "readOnly"),
+        ("full-access", "never", "dangerFullAccess"),
+    ] {
+        f.engine.set_agent_mode(&id, mode).unwrap();
+        assert_eq!(f.turn(&id, "hi"), TurnOutcome::Completed);
+        let turns = f.agent.received("turn/start");
+        let p = turns.last().unwrap();
+        assert_eq!(p["approvalPolicy"], policy);
+        assert_eq!(p["sandboxPolicy"]["type"], sandbox);
+        assert_eq!(
+            p["collaborationMode"]["mode"],
+            if mode == "plan" { "plan" } else { "default" }
+        );
+    }
+    f.engine.stop_session(&id).unwrap();
+    let id = f.start_as(AgentKind::Codex);
+    let resumed = &f.agent.received("thread/resume")[0];
+    assert_eq!(resumed["threadId"], "codex-1");
+    assert_eq!(resumed["approvalPolicy"], "untrusted");
+    assert_eq!(f.turn(&id, "again"), TurnOutcome::Completed);
+    let turns = f.agent.received("turn/start");
+    let last = turns.last().unwrap();
+    assert_eq!(last["input"].as_array().unwrap().len(), 1);
+    assert_eq!(last["approvalPolicy"], "never");
+    assert_eq!(last["model"], "large");
+    assert_eq!(last["effort"], "high");
+    f.engine.stop_session(&id).unwrap();
+    f.agent.forget_sessions();
+    let id = f.start_as(AgentKind::Codex);
+    assert_eq!(f.turn(&id, "next"), TurnOutcome::Completed);
+    let turns = f.agent.received("turn/start");
+    let input = &turns.last().unwrap()["input"];
+    assert!(input[0]["text"].as_str().unwrap().contains(HEADER));
+    assert_eq!(input[1]["text"], "next");
+    f.engine.delete_thread(&f.thread).unwrap();
+    assert_eq!(f.agent.received("thread/delete").len(), 2);
+}
+
+#[test]
+fn codex_requires_authentication_and_supervision() {
+    for (behaviour, message) in [
+        (Behaviour::SignedOut, "codex login"),
+        (Behaviour::NeverAsks, "supervised"),
+    ] {
+        let f = fixture(behaviour);
+        let err = f
+            .engine
+            .start_agent(&f.thread, AgentKind::Codex)
+            .unwrap_err();
+        assert!(err.to_string().contains(message), "{err}");
+        assert!(f.agent.received("turn/start").is_empty());
+    }
 }

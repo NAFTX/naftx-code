@@ -146,7 +146,7 @@ pub struct PlanEntry {
 /// and does not change anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModePreset {
-    /// Asks before editing files or running commands.
+    /// Uses the agent?s supervised policy. Codex may allow safe operations.
     Supervised,
     AutoAcceptEdits,
     /// Acts without asking.
@@ -155,7 +155,7 @@ pub enum ModePreset {
 }
 
 impl ModePreset {
-    /// Recognizes the mode ids of the shipped adapters: Claude's `default`,
+    /// Recognizes stored mode ids: Claude's `default`,
     /// `acceptEdits`, `bypassPermissions` and `plan`, and Codex's
     /// `read-only`, `auto` and `full-access`.
     pub fn of(mode_id: &str) -> Option<Self> {
