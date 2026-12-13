@@ -238,6 +238,11 @@ impl ViewState {
                     return Effect::LoadMessages;
                 }
             }
+            ServerEvent::ThreadUpdated { thread } => {
+                if let Some(existing) = self.threads.iter_mut().find(|t| t.id == thread.id) {
+                    *existing = thread;
+                }
+            }
             ServerEvent::ThreadDeleted { thread_id } => {
                 let mut remaining = std::mem::take(&mut self.threads);
                 remaining.retain(|thread| thread.id != thread_id);
@@ -306,6 +311,7 @@ mod tests {
             project_path: "/p".into(),
             created_at_ms: 0,
             updated_at_ms: updated,
+            provider: None,
         }
     }
 
@@ -316,6 +322,8 @@ mod tests {
             role: Role::User,
             body: id.into(),
             created_at_ms: at,
+            provider: None,
+            model: None,
         }
     }
 

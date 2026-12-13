@@ -13,13 +13,14 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::agent::{
-    AgentBackend, AgentEvent, AgentManager, AgentState, AgentUpdate, ClaudeBackend,
+    AgentBackend, AgentEvent, AgentKind, AgentManager, AgentSettings, AgentState, AgentUpdate,
+    BundledAdapters, StartPlan,
 };
 use crate::config::{self, Config};
 use crate::db::{self, Db, DeviceRecord, MessageRecord, Role, ThreadRecord, TurnRecord};
 use crate::pty::{AgentCommand, SessionEvent, SessionInfo, SessionManager, TerminalSize};
 use crate::trust::{self, ProjectInspection, TrustedProject};
-use crate::{CoreError, Result, fsutil, telemetry, worktree};
+use crate::{CoreError, Result, fsutil, handoff, telemetry, worktree};
 
 mod git;
 
@@ -28,10 +29,14 @@ pub use git::DiffTarget;
 const EVENT_CAPACITY: usize = 1024;
 const MAX_TITLE_BYTES: usize = 512;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Titles taken from a first message are cut to this many characters.
+const AUTO_TITLE_CHARS: usize = 60;
 
 #[derive(Debug, Clone)]
 pub enum EngineEvent {
     ThreadCreated(ThreadRecord),
+    /// A thread was renamed.
+    ThreadUpdated(ThreadRecord),
     ThreadDeleted {
         thread_id: String,
     },
@@ -97,6 +102,8 @@ fn message_record(thread_id: &str, role: Role, body: &str) -> MessageRecord {
         role,
         body: body.to_owned(),
         created_at_ms: now_ms(),
+        agent: None,
+        model: None,
     }
 }
 
@@ -109,8 +116,14 @@ fn relay(db: &Db, events: &broadcast::Sender<EngineEvent>, event: AgentEvent) {
             thread_id,
             role,
             body,
+            agent,
+            model,
         } => {
-            let message = message_record(&thread_id, role, &body);
+            let message = MessageRecord {
+                agent,
+                model,
+                ..message_record(&thread_id, role, &body)
+            };
             match db.insert_message(&message) {
                 Ok(()) => EngineEvent::MessageAdded(message),
                 // The thread was deleted while the agent was still talking.
@@ -121,9 +134,41 @@ fn relay(db: &Db, events: &broadcast::Sender<EngineEvent>, event: AgentEvent) {
                 }
             }
         }
+        AgentEvent::Turn {
+            thread_id,
+            agent,
+            model,
+            record,
+        } => {
+            let kept = db.insert_turn_log(&thread_id, agent, model.as_deref(), &record, now_ms());
+            if let Err(err) = kept {
+                eprintln!("naftxd: could not keep a turn record: {err}");
+            }
+            return;
+        }
+        AgentEvent::Setting {
+            thread_id,
+            agent,
+            key,
+            value,
+        } => {
+            // Fails harmlessly once the thread is gone.
+            let _ = db.set_thread_setting(&thread_id, agent, &key, &value);
+            return;
+        }
     };
     // Sending fails only when nobody is subscribed.
     let _ = events.send(event);
+}
+
+/// A title made from the first line of a message, if it has any words.
+fn title_from(body: &str) -> Option<String> {
+    let line = body.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(match line.char_indices().nth(AUTO_TITLE_CHARS) {
+        Some((end, _)) => format!("{}…", line[..end].trim_end()),
+        None => line,
+    })
 }
 
 fn require_text(field: &str, value: &str, max: usize) -> Result<()> {
@@ -139,7 +184,7 @@ fn require_text(field: &str, value: &str, max: usize) -> Result<()> {
 impl Engine {
     /// Opens (or initializes) the state stored under `home`.
     pub fn open(home: &Path) -> Result<Self> {
-        Self::open_with(home, Arc::new(ClaudeBackend))
+        Self::open_with(home, Arc::new(BundledAdapters))
     }
 
     /// Like [`Engine::open`], reaching agents through `backend`.
@@ -232,9 +277,10 @@ impl Engine {
     }
 
     /// Creates a thread for a project directory. An empty title defaults to the
-    /// directory name.
+    /// directory name until the first message from the user names it.
     pub fn create_thread(&self, title: &str, project_path: &Path) -> Result<ThreadRecord> {
         let project = fsutil::canonical_dir(project_path)?;
+        let title_is_default = title.trim().is_empty();
         let title = match title.trim() {
             "" => project
                 .file_name()
@@ -250,10 +296,33 @@ impl Engine {
             project_path: project.display().to_string(),
             created_at_ms: now,
             updated_at_ms: now,
+            title_is_default,
+            agent: None,
         };
         self.db.insert_thread(&thread)?;
         self.emit(EngineEvent::ThreadCreated(thread.clone()));
         Ok(thread)
+    }
+
+    /// Gives a thread a title of the person's choosing.
+    pub fn rename_thread(&self, id: &str, title: &str) -> Result<ThreadRecord> {
+        let title = title.trim();
+        require_text("title", title, MAX_TITLE_BYTES)?;
+        self.db.rename_thread(id, title)?;
+        let thread = self.db.thread(id)?;
+        self.emit(EngineEvent::ThreadUpdated(thread.clone()));
+        Ok(thread)
+    }
+
+    /// Names a thread that still has its placeholder title after a message.
+    fn title_from_message(&self, thread_id: &str, body: &str) -> Result<()> {
+        let Some(title) = title_from(body) else {
+            return Ok(());
+        };
+        if self.db.replace_default_title(thread_id, &title)? {
+            self.emit(EngineEvent::ThreadUpdated(self.db.thread(thread_id)?));
+        }
+        Ok(())
     }
 
     fn thread_lock(&self, thread_id: &str) -> Arc<Mutex<()>> {
@@ -308,6 +377,9 @@ impl Engine {
         let message = message_record(thread_id, role, body);
         self.db.insert_message(&message)?;
         self.emit(EngineEvent::MessageAdded(message.clone()));
+        if role == Role::User {
+            self.title_from_message(thread_id, body)?;
+        }
         Ok(message)
     }
 
@@ -442,13 +514,43 @@ impl Engine {
         &self.sessions
     }
 
-    /// Starts Claude in the thread's isolated worktree, or returns the session
-    /// it already has. Blocks until it is ready for a prompt.
-    pub fn start_agent(&self, thread_id: &str) -> Result<SessionInfo> {
+    /// Starts an agent in the thread's isolated worktree, or returns the
+    /// session it already has. Blocks until it is ready for a prompt.
+    ///
+    /// A running agent of another kind is stopped first: the thread moves to
+    /// the new one. The agent continues its own record of the conversation
+    /// when it can and nobody else has spoken in the thread since; otherwise
+    /// it is given the thread's history with its first prompt.
+    pub fn start_agent(&self, thread_id: &str, agent: AgentKind) -> Result<SessionInfo> {
         let lock = self.thread_lock(thread_id);
         let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         let (thread_id, worktree) = self.trusted_worktree_for(thread_id)?;
-        self.agents.start(&thread_id, &worktree)
+        if let Some((running, info)) = self.agents.running(&thread_id)
+            && running == agent
+        {
+            return Ok(info);
+        }
+
+        let up_to_date = self
+            .db
+            .last_agent(&thread_id)?
+            .is_none_or(|last| last == agent);
+        let resume = self
+            .db
+            .latest_agent_session(&thread_id, agent)?
+            .filter(|_| up_to_date);
+        let messages = self.db.messages(&thread_id)?;
+        let handoff = handoff::build(agent, &messages, &self.db.turn_logs(&thread_id)?);
+        let plan = StartPlan {
+            resume,
+            settings: self.db.thread_settings(&thread_id, agent)?,
+            handoff,
+        };
+        let info = self.agents.start(&thread_id, agent, &worktree, plan)?;
+        if self.db.set_thread_agent(&thread_id, agent)? {
+            self.emit(EngineEvent::ThreadUpdated(self.db.thread(&thread_id)?));
+        }
+        Ok(info)
     }
 
     /// Every running session, terminal and agent alike.
@@ -470,13 +572,39 @@ impl Engine {
     /// Saves a message from the user and sends it to the agent.
     pub fn prompt_agent(&self, session_id: &str, text: &str) -> Result<MessageRecord> {
         require_text("message", text, MAX_BODY_BYTES)?;
-        let (thread_id, agent_session_id) = self.agents.identify(session_id)?;
-        self.agents.prompt(session_id, text, || {
-            self.db.add_agent_session(&thread_id, &agent_session_id)?;
+        let (thread_id, agent, agent_session_id) = self.agents.identify(session_id)?;
+        self.agents.prompt(session_id, text, |handoff_note| {
+            self.db
+                .add_agent_session(&thread_id, agent, &agent_session_id)?;
+            if let Some(note) = handoff_note {
+                let message = MessageRecord {
+                    agent: Some(agent),
+                    ..message_record(&thread_id, Role::System, note)
+                };
+                self.db.insert_message(&message)?;
+                self.emit(EngineEvent::MessageAdded(message));
+            }
             let message = self.add_message(&thread_id, Role::User, text)?;
             self.turns.begin(&thread_id);
             Ok(message)
         })
+    }
+
+    /// Switches an agent session to one of the modes its agent offers. The
+    /// thread keeps the choice for later sessions.
+    pub fn set_agent_mode(&self, session_id: &str, mode: &str) -> Result<AgentSettings> {
+        self.agents.set_mode(session_id, mode)
+    }
+
+    /// Chooses a value for one of the agent's options, such as its model. The
+    /// thread keeps the choice for later sessions.
+    pub fn set_agent_option(
+        &self,
+        session_id: &str,
+        option: &str,
+        value: &str,
+    ) -> Result<AgentSettings> {
+        self.agents.set_option(session_id, option, value)
     }
 
     pub fn agent_state(&self, session_id: &str) -> Result<AgentState> {
@@ -585,6 +713,10 @@ mod tests {
         ));
         assert!(matches!(
             events.try_recv(),
+            Ok(EngineEvent::ThreadUpdated(_))
+        ));
+        assert!(matches!(
+            events.try_recv(),
             Ok(EngineEvent::ThreadDeleted { .. })
         ));
     }
@@ -601,6 +733,52 @@ mod tests {
 
         assert_eq!(deletion.worktree_retained, Some(worktree.path.clone()));
         assert!(worktree.path.join("work.txt").is_file());
+    }
+
+    #[test]
+    fn the_first_message_names_an_untitled_thread() {
+        let (_home, project, engine) = engine();
+        let thread = engine.create_thread(" ", project.path()).unwrap();
+        assert!(thread.title_is_default);
+        let mut events = engine.subscribe();
+
+        let long = format!("\n  Fix   the {}\nsecond line", "very ".repeat(20));
+        engine.add_message(&thread.id, Role::User, &long).unwrap();
+        let named = engine.thread(&thread.id).unwrap();
+        assert!(named.title.starts_with("Fix the very"));
+        assert!(named.title.ends_with('…'));
+        assert_eq!(named.title.chars().count(), AUTO_TITLE_CHARS + 1);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(EngineEvent::MessageAdded(_))
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(EngineEvent::ThreadUpdated(updated)) if updated == named
+        ));
+
+        // Only the first message names it.
+        engine.add_message(&thread.id, Role::User, "other").unwrap();
+        assert_eq!(engine.thread(&thread.id).unwrap().title, named.title);
+    }
+
+    #[test]
+    fn renaming_keeps_a_chosen_title() {
+        let (_home, project, engine) = engine();
+        let thread = engine.create_thread("", project.path()).unwrap();
+        let renamed = engine.rename_thread(&thread.id, "  Mine ").unwrap();
+        assert_eq!(renamed.title, "Mine");
+        engine.add_message(&thread.id, Role::User, "hello").unwrap();
+        assert_eq!(engine.thread(&thread.id).unwrap().title, "Mine");
+        assert!(engine.rename_thread(&thread.id, " ").is_err());
+        assert!(matches!(
+            engine.rename_thread("missing", "x"),
+            Err(CoreError::NotFound(_))
+        ));
+
+        let titled = engine.create_thread("Given", project.path()).unwrap();
+        engine.add_message(&titled.id, Role::User, "hello").unwrap();
+        assert_eq!(engine.thread(&titled.id).unwrap().title, "Given");
     }
 
     #[test]
@@ -631,7 +809,9 @@ mod tests {
         let engine = Engine::open_with(home.path(), agent).unwrap();
         let thread = engine.create_thread("t", project.path()).unwrap();
 
-        let err = engine.start_agent(&thread.id).unwrap_err();
+        let err = engine
+            .start_agent(&thread.id, AgentKind::Claude)
+            .unwrap_err();
         match err {
             CoreError::ProjectUntrusted {
                 project_path,
@@ -659,12 +839,12 @@ mod tests {
             Ok(EngineEvent::ProjectTrustChanged { trusted: true, .. })
         ));
 
-        let session = engine.start_agent(&thread.id).unwrap();
+        let session = engine.start_agent(&thread.id, AgentKind::Claude).unwrap();
         engine.stop_session(&session.id).unwrap();
 
         engine.revoke_project_trust(project.path()).unwrap();
         assert!(matches!(
-            engine.start_agent(&thread.id),
+            engine.start_agent(&thread.id, AgentKind::Claude),
             Err(CoreError::ProjectUntrusted { .. })
         ));
     }

@@ -136,6 +136,8 @@ mod tests {
             project_path: "/p".into(),
             created_at_ms: 1,
             updated_at_ms: 1,
+            title_is_default: false,
+            agent: None,
         })
         .unwrap();
         assert_eq!(db.next_turn("t").unwrap(), 1);

@@ -15,10 +15,10 @@ use ureq::Body;
 use ureq::http::Response;
 
 use crate::{
-    AgentKind, AgentPrompt, AgentState, ApiError, CreateThread, Device, Health, Message,
-    PairRequest, PairResponse, PairingCode, PermissionAnswer, PostMessage, ProjectUntrustedError,
-    Session, SessionInput, SessionSize, Settings, StartSession, Thread, ThreadDeletion,
-    UpdateTelemetry,
+    AgentKind, AgentPrompt, AgentSettings, AgentState, ApiError, CreateThread, Device, Health,
+    Message, PairRequest, PairResponse, PairingCode, PermissionAnswer, PostMessage,
+    ProjectUntrustedError, RenameThread, Session, SessionInput, SessionSize, SetMode, SetOption,
+    Settings, StartSession, Thread, ThreadDeletion, UpdateTelemetry,
 };
 
 pub use detach::spawn_detached;
@@ -245,6 +245,19 @@ impl Client {
         json(response.map_err(transport)?)
     }
 
+    /// Gives a thread a title of the person's choosing.
+    pub fn rename_thread(&self, thread_id: &str, title: &str) -> Result<Thread> {
+        let path = format!("/api/threads/{}", segment(thread_id)?);
+        let body = RenameThread {
+            title: title.to_owned(),
+        };
+        let request = self.agent.patch(self.url(&path));
+        let response = request
+            .header("authorization", self.bearer())
+            .send_json(&body);
+        json(response.map_err(transport)?)
+    }
+
     pub fn messages(&self, thread_id: &str) -> Result<Vec<Message>> {
         self.get(&format!("/api/threads/{}/messages", segment(thread_id)?))
     }
@@ -341,6 +354,43 @@ impl Client {
     pub fn cancel_turn(&self, session_id: &str) -> Result<()> {
         let path = format!("/api/sessions/{}/cancel", segment(session_id)?);
         self.post(&path, &()).map(drop)
+    }
+
+    fn put<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T> {
+        let request = self.agent.put(self.url(path));
+        let response = request
+            .config()
+            .timeout_global(Some(AGENT_TIMEOUT))
+            .build()
+            .header("authorization", self.bearer())
+            .send_json(body);
+        json(response.map_err(transport)?)
+    }
+
+    /// Switches an agent session to one of the modes in its
+    /// [`AgentSettings`]. The thread keeps the choice.
+    pub fn set_agent_mode(&self, session_id: &str, mode_id: &str) -> Result<AgentSettings> {
+        let path = format!("/api/sessions/{}/mode", segment(session_id)?);
+        let body = SetMode {
+            mode_id: mode_id.to_owned(),
+        };
+        self.put(&path, &body)
+    }
+
+    /// Chooses a value for one of the session's options, such as its model.
+    /// The thread keeps the choice.
+    pub fn set_agent_option(
+        &self,
+        session_id: &str,
+        option_id: &str,
+        value: &str,
+    ) -> Result<AgentSettings> {
+        let path = format!("/api/sessions/{}/options", segment(session_id)?);
+        let body = SetOption {
+            option_id: option_id.to_owned(),
+            value: value.to_owned(),
+        };
+        self.put(&path, &body)
     }
 
     pub fn start_pairing(&self) -> Result<PairingCode> {

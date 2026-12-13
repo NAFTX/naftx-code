@@ -10,6 +10,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
+use crate::agent::AgentKind;
+use crate::handoff::{StoredTurn, TurnRecord as TurnLog};
 use crate::trust::TrustedProject;
 use crate::{CoreError, Result};
 
@@ -19,7 +21,13 @@ pub use turns::TurnRecord;
 
 pub const FILE_NAME: &str = "naftx.db";
 
-const SCHEMA_V1: &str = "
+/// Each entry moves the schema up one `user_version`. Applied in order, each in
+/// its own transaction, so a database is always at exactly one version. Never
+/// edit a released entry: add another.
+const MIGRATIONS: &[&str] = &[
+    // 1: the first schema. `IF NOT EXISTS` because databases created before
+    // versions were read already have these tables.
+    "
 CREATE TABLE IF NOT EXISTS threads (
     id            TEXT PRIMARY KEY,
     title         TEXT NOT NULL,
@@ -47,17 +55,71 @@ CREATE TABLE IF NOT EXISTS devices (
     token_hash    TEXT NOT NULL UNIQUE,
     created_at_ms INTEGER NOT NULL
 );
-PRAGMA user_version = 1;
-";
-
-const SCHEMA_V2: &str = "
-CREATE TABLE IF NOT EXISTS trusted_projects (
+",
+    // 2: more than one agent, settings remembered per thread, titles taken
+    // from the first message, and what is needed to hand a thread to another
+    // session or agent.
+    "
+ALTER TABLE agent_sessions ADD COLUMN agent TEXT NOT NULL DEFAULT 'claude';
+ALTER TABLE threads ADD COLUMN title_is_default INTEGER NOT NULL DEFAULT 0;
+-- The agent last started for the thread.
+ALTER TABLE threads ADD COLUMN agent TEXT;
+-- Who wrote an agent's message. Every earlier one was Claude's.
+ALTER TABLE messages ADD COLUMN agent TEXT;
+ALTER TABLE messages ADD COLUMN model TEXT;
+UPDATE messages SET agent = 'claude' WHERE role = 'agent';
+-- What each finished turn did with tools, and its plan. Removed with the
+-- user message that started the turn.
+CREATE TABLE turn_logs (
+    thread_id       TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    user_message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    agent           TEXT NOT NULL,
+    model           TEXT,
+    record          TEXT NOT NULL,
+    created_at_ms   INTEGER NOT NULL
+);
+CREATE INDEX turn_logs_by_thread ON turn_logs(thread_id, created_at_ms);
+-- The permission mode and options (such as the model) last chosen for a
+-- thread's agent.
+CREATE TABLE thread_settings (
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    agent     TEXT NOT NULL,
+    key       TEXT NOT NULL,
+    value     TEXT NOT NULL,
+    PRIMARY KEY (thread_id, agent, key)
+);
+",
+    // 3: projects the user has trusted to run agents in.
+    "
+CREATE TABLE trusted_projects (
     project_key   TEXT PRIMARY KEY,
     project_path  TEXT NOT NULL,
     trusted_at_ms INTEGER NOT NULL
 );
-PRAGMA user_version = 2;
-";
+",
+    // 4: agent turns and the worktree checkpoints taken around them.
+    turns::SCHEMA,
+];
+
+/// Brings the schema up to date.
+fn migrate(conn: &mut Connection) -> Result<()> {
+    let current: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let latest = MIGRATIONS.len();
+    let applied = usize::try_from(current).unwrap_or(usize::MAX);
+    if applied > latest {
+        return Err(CoreError::Invalid(format!(
+            "the database is from a newer NAFTX (schema {current}, this one knows {latest})"
+        )));
+    }
+    for (index, sql) in MIGRATIONS.iter().enumerate().skip(applied) {
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
+        let version = i64::try_from(index + 1).unwrap_or(i64::MAX);
+        tx.pragma_update(None, "user_version", version)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadRecord {
@@ -66,6 +128,11 @@ pub struct ThreadRecord {
     pub project_path: String,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    /// The title is a placeholder, to be replaced by one taken from the first
+    /// message.
+    pub title_is_default: bool,
+    /// The agent last started for the thread.
+    pub agent: Option<AgentKind>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +167,10 @@ pub struct MessageRecord {
     pub role: Role,
     pub body: String,
     pub created_at_ms: i64,
+    /// The agent that wrote it, for messages from an agent session.
+    pub agent: Option<AgentKind>,
+    /// The model behind an agent's reply, where the agent names it.
+    pub model: Option<String>,
 }
 
 /// A paired remote device. Only the hash of its session token is stored.
@@ -116,13 +187,13 @@ pub struct Db {
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "DELETE")?;
         conn.pragma_update(None, "secure_delete", "ON")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
-        migrate(&conn)?;
+        migrate(&mut conn)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -142,14 +213,17 @@ impl Db {
 
     pub fn insert_thread(&self, thread: &ThreadRecord) -> Result<()> {
         self.conn().execute(
-            "INSERT INTO threads (id, title, project_path, created_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO threads
+               (id, title, project_path, created_at_ms, updated_at_ms, title_is_default, agent)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 thread.id,
                 thread.title,
                 thread.project_path,
                 thread.created_at_ms,
-                thread.updated_at_ms
+                thread.updated_at_ms,
+                thread.title_is_default,
+                thread.agent.map(AgentKind::as_str)
             ],
         )?;
         Ok(())
@@ -159,7 +233,7 @@ impl Db {
     pub fn threads(&self) -> Result<Vec<ThreadRecord>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id, title, project_path, created_at_ms, updated_at_ms
+            "SELECT id, title, project_path, created_at_ms, updated_at_ms, title_is_default, agent
              FROM threads ORDER BY updated_at_ms DESC, rowid DESC",
         )?;
         let rows = stmt.query_map([], thread_from_row)?;
@@ -169,13 +243,104 @@ impl Db {
     pub fn thread(&self, id: &str) -> Result<ThreadRecord> {
         self.conn()
             .query_row(
-                "SELECT id, title, project_path, created_at_ms, updated_at_ms
+                "SELECT id, title, project_path, created_at_ms, updated_at_ms, title_is_default, agent
                  FROM threads WHERE id = ?1",
                 [id],
                 thread_from_row,
             )
             .optional()?
             .ok_or(CoreError::NotFound("thread"))
+    }
+
+    /// Gives a thread the title a person chose.
+    pub fn rename_thread(&self, id: &str, title: &str) -> Result<()> {
+        let changed = self.conn().execute(
+            "UPDATE threads SET title = ?2, title_is_default = 0 WHERE id = ?1",
+            params![id, title],
+        )?;
+        if changed == 0 {
+            return Err(CoreError::NotFound("thread"));
+        }
+        Ok(())
+    }
+
+    /// Replaces a placeholder title. Returns `false`, changing nothing, when
+    /// the thread already has a real one.
+    pub fn replace_default_title(&self, id: &str, title: &str) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE threads SET title = ?2, title_is_default = 0
+             WHERE id = ?1 AND title_is_default = 1",
+            params![id, title],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Records which agent the thread runs now. Returns whether it changed.
+    pub fn set_thread_agent(&self, id: &str, agent: AgentKind) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE threads SET agent = ?2 WHERE id = ?1 AND agent IS NOT ?2",
+            params![id, agent.as_str()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// The agent that wrote the thread's latest message from an agent session.
+    pub fn last_agent(&self, thread_id: &str) -> Result<Option<AgentKind>> {
+        let agent: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT agent FROM messages WHERE thread_id = ?1 AND agent IS NOT NULL
+                 ORDER BY created_at_ms DESC, rowid DESC LIMIT 1",
+                [thread_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(agent.as_deref().and_then(AgentKind::parse))
+    }
+
+    /// Keeps what a finished turn did, tied to the turn's user message: the
+    /// latest one in the thread. Nothing is kept if that has been deleted.
+    pub fn insert_turn_log(
+        &self,
+        thread_id: &str,
+        agent: AgentKind,
+        model: Option<&str>,
+        record: &TurnLog,
+        created_at_ms: i64,
+    ) -> Result<()> {
+        let record = serde_json::to_string(record)
+            .map_err(|err| CoreError::Invalid(format!("turn record: {err}")))?;
+        self.conn().execute(
+            "INSERT INTO turn_logs (thread_id, user_message_id, agent, model, record, created_at_ms)
+             SELECT ?1, id, ?2, ?3, ?4, ?5 FROM messages
+             WHERE thread_id = ?1 AND role = 'user'
+             ORDER BY created_at_ms DESC, rowid DESC LIMIT 1",
+            params![thread_id, agent.as_str(), model, record, created_at_ms],
+        )?;
+        Ok(())
+    }
+
+    /// The kept turn records of a thread, oldest first. Unreadable ones are
+    /// skipped.
+    pub fn turn_logs(&self, thread_id: &str) -> Result<Vec<StoredTurn>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT user_message_id, record FROM turn_logs
+             WHERE thread_id = ?1 ORDER BY created_at_ms, rowid",
+        )?;
+        let rows = stmt.query_map([thread_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let rows: Vec<_> = rows.collect::<rusqlite::Result<_>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(user_message_id, record)| {
+                Some(StoredTurn {
+                    user_message_id,
+                    record: serde_json::from_str(&record).ok()?,
+                })
+            })
+            .collect())
     }
 
     pub fn insert_message(&self, message: &MessageRecord) -> Result<()> {
@@ -189,14 +354,16 @@ impl Db {
             return Err(CoreError::NotFound("thread"));
         }
         tx.execute(
-            "INSERT INTO messages (id, thread_id, role, body, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO messages (id, thread_id, role, body, created_at_ms, agent, model)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 message.id,
                 message.thread_id,
                 message.role.as_str(),
                 message.body,
-                message.created_at_ms
+                message.created_at_ms,
+                message.agent.map(AgentKind::as_str),
+                message.model
             ],
         )?;
         tx.commit()?;
@@ -204,22 +371,85 @@ impl Db {
     }
 
     /// Remembers that a thread used an agent's session. Repeats are ignored.
-    pub fn add_agent_session(&self, thread_id: &str, agent_session_id: &str) -> Result<()> {
+    pub fn add_agent_session(
+        &self,
+        thread_id: &str,
+        agent: AgentKind,
+        agent_session_id: &str,
+    ) -> Result<()> {
         self.conn().execute(
-            "INSERT OR IGNORE INTO agent_sessions (thread_id, agent_session_id)
-             VALUES (?1, ?2)",
-            params![thread_id, agent_session_id],
+            "INSERT OR IGNORE INTO agent_sessions (thread_id, agent_session_id, agent)
+             VALUES (?1, ?2, ?3)",
+            params![thread_id, agent_session_id, agent.as_str()],
         )?;
         Ok(())
     }
 
-    /// The agent's names for a thread's conversations, oldest first.
-    pub fn agent_sessions(&self, thread_id: &str) -> Result<Vec<String>> {
+    /// The agents' names for a thread's conversations, oldest first. Rows of
+    /// an agent this build does not know are left out.
+    pub fn agent_sessions(&self, thread_id: &str) -> Result<Vec<(AgentKind, String)>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT agent_session_id FROM agent_sessions WHERE thread_id = ?1 ORDER BY rowid",
+            "SELECT agent, agent_session_id FROM agent_sessions
+             WHERE thread_id = ?1 ORDER BY rowid",
         )?;
-        let rows = stmt.query_map([thread_id], |row| row.get(0))?;
+        let rows = stmt.query_map([thread_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let rows: Vec<_> = rows.collect::<rusqlite::Result<_>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(agent, id)| Some((AgentKind::parse(&agent)?, id)))
+            .collect())
+    }
+
+    /// The conversation a thread last had with an agent, to continue it.
+    pub fn latest_agent_session(
+        &self,
+        thread_id: &str,
+        agent: AgentKind,
+    ) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT agent_session_id FROM agent_sessions
+                 WHERE thread_id = ?1 AND agent = ?2 ORDER BY rowid DESC LIMIT 1",
+                params![thread_id, agent.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Remembers a setting of a thread's agent, replacing any earlier value.
+    pub fn set_thread_setting(
+        &self,
+        thread_id: &str,
+        agent: AgentKind,
+        key: &str,
+        value: &str,
+    ) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO thread_settings (thread_id, agent, key, value) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (thread_id, agent, key) DO UPDATE SET value = excluded.value",
+            params![thread_id, agent.as_str(), key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Every remembered setting of a thread's agent, by key.
+    pub fn thread_settings(
+        &self,
+        thread_id: &str,
+        agent: AgentKind,
+    ) -> Result<Vec<(String, String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT key, value FROM thread_settings
+             WHERE thread_id = ?1 AND agent = ?2 ORDER BY key",
+        )?;
+        let rows = stmt.query_map(params![thread_id, agent.as_str()], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -227,7 +457,7 @@ impl Db {
     pub fn messages(&self, thread_id: &str) -> Result<Vec<MessageRecord>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id, thread_id, role, body, created_at_ms
+            "SELECT id, thread_id, role, body, created_at_ms, agent, model
              FROM messages WHERE thread_id = ?1 ORDER BY created_at_ms, rowid",
         )?;
         let rows = stmt.query_map([thread_id], |row| {
@@ -237,6 +467,11 @@ impl Db {
                 role: Role::parse(&row.get::<_, String>(2)?),
                 body: row.get(3)?,
                 created_at_ms: row.get(4)?,
+                agent: row
+                    .get::<_, Option<String>>(5)?
+                    .as_deref()
+                    .and_then(AgentKind::parse),
+                model: row.get(6)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -348,21 +583,6 @@ impl Db {
     }
 }
 
-fn migrate(conn: &Connection) -> Result<()> {
-    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version < 1 {
-        conn.execute_batch(SCHEMA_V1)?;
-    }
-    if version < 2 {
-        conn.execute_batch(SCHEMA_V2)?;
-    }
-    if version < 3 {
-        conn.execute_batch(turns::SCHEMA)?;
-        conn.pragma_update(None, "user_version", 3)?;
-    }
-    Ok(())
-}
-
 fn trusted_project_from_row(row: &Row<'_>) -> rusqlite::Result<TrustedProject> {
     Ok(TrustedProject {
         project_path: row.get(0)?,
@@ -377,6 +597,11 @@ fn thread_from_row(row: &Row<'_>) -> rusqlite::Result<ThreadRecord> {
         project_path: row.get(2)?,
         created_at_ms: row.get(3)?,
         updated_at_ms: row.get(4)?,
+        title_is_default: row.get(5)?,
+        agent: row
+            .get::<_, Option<String>>(6)?
+            .as_deref()
+            .and_then(AgentKind::parse),
     })
 }
 
@@ -399,6 +624,8 @@ mod tests {
             project_path: "/tmp/project".into(),
             created_at_ms: 1,
             updated_at_ms: 1,
+            title_is_default: false,
+            agent: None,
         }
     }
 
@@ -409,6 +636,8 @@ mod tests {
             role: Role::User,
             body: body.into(),
             created_at_ms: 2,
+            agent: None,
+            model: None,
         }
     }
 
@@ -468,6 +697,134 @@ mod tests {
     }
 
     #[test]
+    fn upgrades_a_database_from_before_versions_were_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.execute_batch(
+                "PRAGMA user_version = 1;
+                 INSERT INTO threads VALUES ('t', 'old', '/p', 1, 1);
+                 INSERT INTO messages VALUES ('m', 't', 'agent', 'hi', 2);
+                 INSERT INTO agent_sessions VALUES ('t', 'old-session');",
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(&path).unwrap();
+        let version: i64 = db
+            .conn()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, i64::try_from(MIGRATIONS.len()).unwrap());
+        assert_eq!(
+            db.agent_sessions("t").unwrap(),
+            [(AgentKind::Claude, "old-session".to_owned())]
+        );
+        assert!(!db.thread("t").unwrap().title_is_default);
+        assert_eq!(db.messages("t").unwrap()[0].agent, Some(AgentKind::Claude));
+        assert_eq!(db.last_agent("t").unwrap(), Some(AgentKind::Claude));
+        drop(db);
+        // Opening again applies nothing twice.
+        Db::open(&path).unwrap();
+    }
+
+    #[test]
+    fn refuses_a_database_from_a_newer_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("PRAGMA user_version = 999;")
+            .unwrap();
+        assert!(matches!(Db::open(&path), Err(CoreError::Invalid(_))));
+    }
+
+    #[test]
+    fn remembers_agent_sessions_and_settings_per_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join(FILE_NAME)).unwrap();
+        db.insert_thread(&thread("t", "t")).unwrap();
+        db.add_agent_session("t", AgentKind::Claude, "c1").unwrap();
+        db.add_agent_session("t", AgentKind::Codex, "x1").unwrap();
+        db.add_agent_session("t", AgentKind::Claude, "c2").unwrap();
+        db.add_agent_session("t", AgentKind::Claude, "c1").unwrap();
+        let latest = db.latest_agent_session("t", AgentKind::Claude).unwrap();
+        assert_eq!(latest.as_deref(), Some("c2"));
+        assert_eq!(db.agent_sessions("t").unwrap().len(), 3);
+
+        db.set_thread_setting("t", AgentKind::Claude, "mode", "plan")
+            .unwrap();
+        db.set_thread_setting("t", AgentKind::Claude, "mode", "default")
+            .unwrap();
+        assert_eq!(
+            db.thread_settings("t", AgentKind::Claude).unwrap(),
+            [("mode".to_owned(), "default".to_owned())]
+        );
+        assert!(
+            db.thread_settings("t", AgentKind::Codex)
+                .unwrap()
+                .is_empty()
+        );
+
+        db.delete_thread("t").unwrap();
+        assert!(
+            db.thread_settings("t", AgentKind::Claude)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn turn_records_go_with_the_message_that_started_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join(FILE_NAME)).unwrap();
+        db.insert_thread(&thread("t", "t")).unwrap();
+        let record = TurnLog {
+            tools: vec![crate::handoff::ToolSummary {
+                kind: "edit".into(),
+                title: "NAFTX-TOOL-CANARY".into(),
+                paths: vec![],
+                outcome: "completed".into(),
+            }],
+            plan: vec![],
+        };
+        // Without a user message there is no turn to keep it for.
+        db.insert_turn_log("t", AgentKind::Codex, None, &record, 1)
+            .unwrap();
+        assert!(db.turn_logs("t").unwrap().is_empty());
+
+        db.insert_message(&message("m", "t", "hi")).unwrap();
+        db.insert_turn_log("t", AgentKind::Codex, Some("gpt"), &record, 3)
+            .unwrap();
+        assert_eq!(db.turn_logs("t").unwrap()[0].user_message_id, "m");
+
+        db.delete_message("t", "m").unwrap();
+        assert!(db.turn_logs("t").unwrap().is_empty());
+        assert!(!on_disk(dir.path(), "NAFTX-TOOL-CANARY"));
+    }
+
+    #[test]
+    fn only_placeholder_titles_are_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join(FILE_NAME)).unwrap();
+        let mut placeholder = thread("t", "project");
+        placeholder.title_is_default = true;
+        db.insert_thread(&placeholder).unwrap();
+        assert!(db.replace_default_title("t", "Fix the build").unwrap());
+        assert!(!db.replace_default_title("t", "Later").unwrap());
+        assert_eq!(db.thread("t").unwrap().title, "Fix the build");
+
+        db.rename_thread("t", "Mine").unwrap();
+        assert_eq!(db.thread("t").unwrap().title, "Mine");
+        assert!(matches!(
+            db.rename_thread("nope", "x"),
+            Err(CoreError::NotFound("thread"))
+        ));
+    }
+
+    #[test]
     fn message_deletion_is_scoped_to_its_thread() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join(FILE_NAME)).unwrap();
@@ -503,7 +860,8 @@ mod tests {
         let path = dir.path().join(FILE_NAME);
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.execute_batch("PRAGMA user_version = 1;").unwrap();
             conn.execute(
                 "INSERT INTO threads (id, title, project_path, created_at_ms, updated_at_ms)
                  VALUES ('t1', 'kept', '/tmp/p', 1, 1)",

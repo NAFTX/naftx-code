@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use naftx_core::agent::{AgentBackend, ClaudeBackend};
+use naftx_core::agent::{AgentBackend, BundledAdapters};
 use naftx_core::daemon::Engine;
 use naftx_core::{CoreError, fsutil};
 use tokio::net::TcpListener;
@@ -65,7 +65,7 @@ pub struct Daemon {
 impl Daemon {
     /// `port` 0 picks a free port.
     pub async fn bind(home: &Path, port: u16) -> Result<Self, ServerError> {
-        Self::bind_with(home, port, Arc::new(ClaudeBackend)).await
+        Self::bind_with(home, port, Arc::new(BundledAdapters)).await
     }
 
     /// Like [`Daemon::bind`], reaching agents through `backend`.

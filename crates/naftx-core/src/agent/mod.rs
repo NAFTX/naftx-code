@@ -4,13 +4,15 @@
 //! can stay synchronous.
 
 mod connection;
+mod controls;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;
+mod kind;
 mod process;
 mod state;
 mod turn;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -18,21 +20,28 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
-pub use process::{ADAPTER_ENV, AgentBackend, AgentConnection, AgentProcess, ClaudeBackend};
+pub use kind::AgentKind;
+pub use process::{
+    ADAPTER_ENV, AgentBackend, AgentConnection, AgentProcess, BundledAdapters, CODEX_ADAPTER_ENV,
+};
 pub use state::{
-    AgentChange, AgentState, AgentUpdate, ChoiceKind, PermissionChoice, PermissionPrompt,
-    ToolActivity, ToolStatus, TurnOutcome,
+    AgentChange, AgentMode, AgentOption, AgentSettings, AgentState, AgentUpdate, ChoiceKind,
+    ModePreset, OptionCategory, OptionValue, PermissionChoice, PermissionPrompt, PlanEntry,
+    PlanPriority, PlanStatus, ToolActivity, ToolContent, ToolKind, ToolLocation, ToolStatus,
+    TurnOutcome,
 };
 
-use self::connection::Command;
+use self::connection::{Command, Opened, Reply, Resume};
 use self::turn::Shared;
 use crate::db::Role;
+use crate::handoff::{Handoff, TurnRecord};
 use crate::pty::{SessionEvent, SessionInfo, SessionInterface};
 use crate::{CoreError, Result};
 
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
-const PROGRAM: &str = "claude";
+/// How long a change of mode or option may take.
+const SETTING_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
@@ -44,18 +53,49 @@ pub enum AgentEvent {
         thread_id: String,
         role: Role,
         body: String,
+        agent: Option<AgentKind>,
+        /// The model that wrote an agent's reply, where the agent names it.
+        model: Option<String>,
+    },
+    /// What a finished turn did, for handing the thread to another session.
+    Turn {
+        thread_id: String,
+        agent: AgentKind,
+        model: Option<String>,
+        record: TurnRecord,
+    },
+    /// A mode or option of the thread's agent to remember.
+    Setting {
+        thread_id: String,
+        agent: AgentKind,
+        key: String,
+        value: String,
     },
 }
 
 type Sink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
 type Registry = Arc<Mutex<HashMap<String, Arc<Session>>>>;
 
+/// How a session starts: what to continue, or else what to tell the agent.
+#[derive(Debug, Clone, Default)]
+pub struct StartPlan {
+    /// The agent's own id of the thread's last conversation with it.
+    pub resume: Option<String>,
+    /// Remembered settings, by key.
+    pub settings: Vec<(String, String)>,
+    /// Sent ahead of the first prompt unless the conversation is continued.
+    pub handoff: Option<Handoff>,
+}
+
 struct Session {
     info: SessionInfo,
+    agent: AgentKind,
     /// The agent's own name for the conversation.
     agent_session_id: String,
     shared: Arc<Shared>,
     commands: UnboundedSender<Command>,
+    /// Context still to be sent with the first prompt.
+    handoff: Mutex<Option<Handoff>>,
 }
 
 pub struct AgentManager {
@@ -87,23 +127,36 @@ impl AgentManager {
         }
     }
 
-    /// Starts an agent in `cwd`, or returns the one the thread already has.
-    /// Blocks until it is ready for a prompt.
-    ///
-    /// Callers must not start the same thread's agent concurrently.
-    pub fn start(&self, thread_id: &str, cwd: &Path) -> Result<SessionInfo> {
-        let existing = lock(&self.sessions)
+    /// The agent the thread has running, if any.
+    pub fn running(&self, thread_id: &str) -> Option<(AgentKind, SessionInfo)> {
+        lock(&self.sessions)
             .values()
             .find(|session| session.info.thread_id == thread_id)
-            .map(|session| session.info.clone());
-        if let Some(info) = existing {
-            return Ok(info);
+            .map(|session| (session.agent, session.info.clone()))
+    }
+
+    /// Starts an agent in `cwd`, or returns the one the thread already has.
+    /// A thread runs one agent at a time: one of another kind is stopped
+    /// first. Blocks until it is ready for a prompt.
+    ///
+    /// Callers must not start the same thread's agent concurrently.
+    pub fn start(
+        &self,
+        thread_id: &str,
+        agent: AgentKind,
+        cwd: &Path,
+        plan: StartPlan,
+    ) -> Result<SessionInfo> {
+        match self.running(thread_id) {
+            Some((running, info)) if running == agent => return Ok(info),
+            Some(_) => self.stop_thread(thread_id),
+            None => {}
         }
 
         let info = SessionInfo {
             id: uuid::Uuid::new_v4().to_string(),
             thread_id: thread_id.to_owned(),
-            program: PROGRAM.to_owned(),
+            program: agent.as_str().to_owned(),
             worktree_path: cwd.display().to_string(),
             interface: SessionInterface::Agent,
         };
@@ -114,7 +167,9 @@ impl AgentManager {
             sessions: self.sessions.clone(),
             sink: self.sink.clone(),
             info: info.clone(),
+            agent,
             cwd: cwd.to_owned(),
+            plan,
         };
         let handle = commands.clone();
         std::thread::spawn(move || task.run(handle, inbox, ready_tx));
@@ -123,11 +178,15 @@ impl AgentManager {
             Ok(result) => result.map(|()| info),
             Err(RecvTimeoutError::Timeout) => {
                 let _ = commands.send(Command::Stop);
-                Err(CoreError::Agent("Claude took too long to start".to_owned()))
+                Err(CoreError::Agent(format!(
+                    "{} took too long to start",
+                    agent.name()
+                )))
             }
-            Err(RecvTimeoutError::Disconnected) => {
-                Err(CoreError::Agent("Claude stopped while starting".to_owned()))
-            }
+            Err(RecvTimeoutError::Disconnected) => Err(CoreError::Agent(format!(
+                "{} stopped while starting",
+                agent.name()
+            ))),
         }
     }
 
@@ -154,30 +213,69 @@ impl AgentManager {
         Ok(self.session(id)?.shared.snapshot())
     }
 
-    /// The thread a session belongs to and the agent's name for it.
-    pub fn identify(&self, id: &str) -> Result<(String, String)> {
+    /// The thread a session belongs to, its agent and the agent's name for it.
+    pub fn identify(&self, id: &str) -> Result<(String, AgentKind, String)> {
         let session = self.session(id)?;
         Ok((
             session.info.thread_id.clone(),
+            session.agent,
             session.agent_session_id.clone(),
         ))
     }
 
-    /// Sends a prompt. `record` runs only once the agent has accepted the turn.
-    pub fn prompt<T>(&self, id: &str, text: &str, record: impl FnOnce() -> Result<T>) -> Result<T> {
+    /// Sends a prompt. `record` runs only once the agent has accepted the turn,
+    /// with the note to save when earlier context goes along with it.
+    pub fn prompt<T>(
+        &self,
+        id: &str,
+        text: &str,
+        record: impl FnOnce(Option<&str>) -> Result<T>,
+    ) -> Result<T> {
         let session = self.session(id)?;
-        let recorded = session.shared.begin(record)?;
-        if session
-            .commands
-            .send(Command::Prompt(text.to_owned()))
-            .is_err()
-        {
+        let note = lock(&session.handoff).as_ref().map(|h| h.note.clone());
+        let recorded = session.shared.begin(|| record(note.as_deref()))?;
+        let mut blocks = Vec::new();
+        if let Some(handoff) = lock(&session.handoff).take() {
+            blocks.push(handoff.text);
+        }
+        blocks.push(text.to_owned());
+        if session.commands.send(Command::Prompt(blocks)).is_err() {
             session.shared.finish(
                 TurnOutcome::Failed,
-                Some("Claude is no longer running".to_owned()),
+                Some(format!("{} is no longer running", session.agent.name())),
             );
         }
         Ok(recorded)
+    }
+
+    fn setting(&self, id: &str, command: impl FnOnce(Reply) -> Command) -> Result<AgentSettings> {
+        let session = self.session(id)?;
+        let (reply, result) = mpsc::sync_channel(1);
+        session
+            .commands
+            .send(command(reply))
+            .map_err(|_| CoreError::Agent(format!("{} is no longer running", session.agent)))?;
+        match result.recv_timeout(SETTING_TIMEOUT) {
+            Ok(outcome) => outcome.map(|()| session.shared.settings()),
+            Err(_) => Err(CoreError::Agent(format!(
+                "{} did not confirm the change",
+                session.agent
+            ))),
+        }
+    }
+
+    /// Switches the session to one of the modes its agent offers.
+    pub fn set_mode(&self, id: &str, mode: &str) -> Result<AgentSettings> {
+        self.setting(id, |reply| Command::SetMode(mode.to_owned(), reply))
+    }
+
+    /// Chooses a value for one of the agent's options, such as its model.
+    pub fn set_option(&self, id: &str, option: &str, value: &str) -> Result<AgentSettings> {
+        self.setting(id, |reply| Command::SetOption {
+            option: option.to_owned(),
+            value: value.to_owned(),
+            reply,
+        })
     }
 
     /// Answers a pending approval request with one of its choices.
@@ -219,16 +317,33 @@ impl AgentManager {
         }
     }
 
-    /// Asks the agent to erase its own transcripts of the given sessions.
-    pub fn delete_history(&self, cwd: &Path, agent_session_ids: &[String]) -> Result<()> {
-        let backend = self.backend.clone();
-        let cwd = cwd.to_owned();
-        let ids = agent_session_ids.to_vec();
-        std::thread::spawn(move || {
-            runtime()?.block_on(connection::delete_history(backend.as_ref(), &cwd, &ids))
-        })
-        .join()
-        .map_err(|_| CoreError::Agent("history removal failed".to_owned()))?
+    /// Asks each agent to erase its own transcripts of the given sessions.
+    /// Fails if any of them could not.
+    pub fn delete_history(&self, cwd: &Path, sessions: &[(AgentKind, String)]) -> Result<()> {
+        let mut by_agent: BTreeMap<AgentKind, Vec<String>> = BTreeMap::new();
+        for (agent, id) in sessions {
+            by_agent.entry(*agent).or_default().push(id.clone());
+        }
+        let mut outcome = Ok(());
+        for (agent, ids) in by_agent {
+            let backend = self.backend.clone();
+            let cwd = cwd.to_owned();
+            let deleted = std::thread::spawn(move || {
+                runtime()?.block_on(connection::delete_history(
+                    backend.as_ref(),
+                    agent,
+                    &cwd,
+                    &ids,
+                ))
+            })
+            .join()
+            .map_err(|_| CoreError::Agent("history removal failed".to_owned()))
+            .and_then(|result| result);
+            if deleted.is_err() && outcome.is_ok() {
+                outcome = deleted;
+            }
+        }
+        outcome
     }
 }
 
@@ -244,7 +359,9 @@ struct SessionTask {
     sessions: Registry,
     sink: Sink,
     info: SessionInfo,
+    agent: AgentKind,
     cwd: PathBuf,
+    plan: StartPlan,
 }
 
 impl SessionTask {
@@ -264,15 +381,24 @@ impl SessionTask {
         let shared = Arc::new(Shared::new(
             &self.info.id,
             &self.info.thread_id,
+            self.agent,
             self.sink.clone(),
         ));
-        let opened = |result: Result<String>| match result {
-            Ok(agent_session_id) => {
+        let StartPlan {
+            resume,
+            settings,
+            handoff,
+        } = self.plan;
+        let opened = |result: Result<Opened>| match result {
+            Ok(opened) => {
                 let session = Session {
                     info: self.info.clone(),
-                    agent_session_id,
+                    agent: self.agent,
+                    agent_session_id: opened.agent_session_id,
                     shared: shared.clone(),
                     commands,
+                    // A continued conversation needs no reminder.
+                    handoff: Mutex::new(handoff.filter(|_| !opened.resumed)),
                 };
                 lock(&self.sessions).insert(self.info.id.clone(), Arc::new(session));
                 (self.sink)(AgentEvent::Session(SessionEvent::Started(
@@ -282,9 +408,15 @@ impl SessionTask {
             }
             Err(err) => ready.send(Err(err)).is_ok(),
         };
+        let resume = Resume {
+            session: resume,
+            settings,
+        };
         runtime.block_on(connection::serve(
             self.backend.as_ref(),
+            self.agent,
             &self.cwd,
+            resume,
             shared.clone(),
             inbox,
             opened,

@@ -14,6 +14,7 @@ use axum::middleware::map_response;
 use axum::response::Response;
 use axum::routing::{any, delete, get, post, put};
 use axum::{Json, Router};
+use naftx_core::agent;
 use naftx_core::db::Role;
 use naftx_core::pty::{AgentCommand, TerminalSize};
 
@@ -21,9 +22,10 @@ use super::auth::{self, LocalOnly, Principal};
 use super::error::{Failure, blocking};
 use super::{AppState, convert, lifetime, pwa, trust, ws};
 use crate::{
-    AgentKind, AgentPrompt, AgentState, CreateThread, Device, Health, Message, PROTOCOL_VERSION,
-    PairRequest, PairResponse, PairingCode, PermissionAnswer, PostMessage, SERVICE_NAME, Session,
-    SessionInput, SessionSize, Settings, StartSession, Thread, ThreadDeletion, UpdateTelemetry,
+    AgentKind, AgentPrompt, AgentSettings, AgentState, CreateThread, Device, Health, Message,
+    PROTOCOL_VERSION, PairRequest, PairResponse, PairingCode, PermissionAnswer, PostMessage,
+    RenameThread, SERVICE_NAME, Session, SessionInput, SessionSize, SetMode, SetOption, Settings,
+    StartSession, Thread, ThreadDeletion, UpdateTelemetry,
 };
 
 type Reply<T> = Result<Json<T>, Failure>;
@@ -45,7 +47,10 @@ pub(super) fn router(state: Arc<AppState>) -> Router {
         )
         .route("/projects/trust/inspect", get(trust::inspect))
         .route("/threads", get(threads).post(create_thread))
-        .route("/threads/{thread}", delete(delete_thread))
+        .route(
+            "/threads/{thread}",
+            delete(delete_thread).patch(rename_thread),
+        )
         .route(
             "/threads/{thread}/messages",
             get(messages).post(post_message),
@@ -66,6 +71,9 @@ pub(super) fn router(state: Arc<AppState>) -> Router {
             post(answer_permission),
         )
         .route("/sessions/{session}/cancel", post(cancel_turn))
+        // Modes and options (such as the model) of an agent session.
+        .route("/sessions/{session}/mode", put(set_mode))
+        .route("/sessions/{session}/options", put(set_option))
         .merge(super::git::routes())
         .route("/shutdown", post(shutdown))
         .route("/leave", post(leave))
@@ -186,6 +194,19 @@ async fn delete_thread(
     }))
 }
 
+async fn rename_thread(
+    _: Principal,
+    State(state): App,
+    Path(thread_id): Path<String>,
+    Json(request): Json<RenameThread>,
+) -> Reply<Thread> {
+    let record = blocking(&state, move |engine| {
+        engine.rename_thread(&thread_id, &request.title)
+    })
+    .await?;
+    Ok(Json(convert::thread(record)))
+}
+
 async fn messages(
     _: Principal,
     State(state): App,
@@ -231,24 +252,23 @@ async fn start_session(
     Path(thread_id): Path<String>,
     Json(request): Json<StartSession>,
 ) -> Reply<Session> {
-    let command = match request.agent {
-        AgentKind::Claude => {
-            let info = blocking(&state, move |engine| engine.start_agent(&thread_id)).await?;
-            return Ok(Json(convert::session(info)));
-        }
-        AgentKind::Codex => AgentCommand::new("codex", []),
+    let agent = match request.agent {
+        AgentKind::Claude => agent::AgentKind::Claude,
+        AgentKind::Codex => agent::AgentKind::Codex,
         AgentKind::Custom { program, args } => {
             if principal != Principal::Local {
                 return Err(Failure::forbidden());
             }
-            AgentCommand::new(program, args)
+            let command = AgentCommand::new(program, args);
+            let size = TerminalSize::clamped(request.rows, request.cols);
+            let info = blocking(&state, move |engine| {
+                engine.start_session(&thread_id, &command, size)
+            })
+            .await?;
+            return Ok(Json(convert::session(info)));
         }
     };
-    let size = TerminalSize::clamped(request.rows, request.cols);
-    let info = blocking(&state, move |engine| {
-        engine.start_session(&thread_id, &command, size)
-    })
-    .await?;
+    let info = blocking(&state, move |engine| engine.start_agent(&thread_id, agent)).await?;
     Ok(Json(convert::session(info)))
 }
 
@@ -322,6 +342,32 @@ async fn answer_permission(
 async fn cancel_turn(_: Principal, State(state): App, Path(session_id): Path<String>) -> Empty {
     blocking(&state, move |engine| engine.cancel_turn(&session_id)).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn set_mode(
+    _: Principal,
+    State(state): App,
+    Path(session_id): Path<String>,
+    Json(request): Json<SetMode>,
+) -> Reply<AgentSettings> {
+    let settings = blocking(&state, move |engine| {
+        engine.set_agent_mode(&session_id, &request.mode_id)
+    })
+    .await?;
+    Ok(Json(convert::agent_settings(settings)))
+}
+
+async fn set_option(
+    _: Principal,
+    State(state): App,
+    Path(session_id): Path<String>,
+    Json(request): Json<SetOption>,
+) -> Reply<AgentSettings> {
+    let settings = blocking(&state, move |engine| {
+        engine.set_agent_option(&session_id, &request.option_id, &request.value)
+    })
+    .await?;
+    Ok(Json(convert::agent_settings(settings)))
 }
 
 async fn shutdown(_: LocalOnly, State(state): App) -> StatusCode {

@@ -333,6 +333,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+    use crate::agent::AgentKind;
     use crate::agent::fake::{Behaviour, FakeAgent};
     use crate::worktree::tests::init_repo;
 
@@ -378,7 +379,7 @@ mod tests {
             engine.git_status(&thread),
             Err(CoreError::NotFound("worktree"))
         ));
-        let session = engine.start_agent(&thread).unwrap();
+        let session = engine.start_agent(&thread, AgentKind::Claude).unwrap();
         let worktree = PathBuf::from(&session.worktree_path);
 
         engine.prompt_agent(&session.id, "wait").unwrap();

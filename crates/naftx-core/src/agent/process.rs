@@ -1,7 +1,9 @@
-//! Launching the Claude adapter, which in turn runs the user's own `claude`.
+//! Launching the adapters shipped beside `naftxd`.
 //!
-//! NAFTX offers no sign-in and handles no Claude credentials: the user signs in
-//! with `claude auth login`, and `claude` reads its own credentials.
+//! The Claude adapter runs the user's own `claude`; the Codex adapter has
+//! Codex built in. NAFTX offers no sign-in and handles no credentials: the user
+//! signs in with `claude auth login` or `codex login`, and each agent reads its
+//! own credentials.
 
 use std::env::consts::EXE_SUFFIX;
 use std::ffi::OsString;
@@ -15,13 +17,15 @@ use std::time::Duration;
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
+use super::AgentKind;
 use crate::{CoreError, Result};
 
-/// Points at an adapter executable other than the bundled one.
+/// Points at a Claude adapter executable other than the bundled one.
 pub const ADAPTER_ENV: &str = "NAFTX_CLAUDE_ADAPTER";
-/// The adapter's own variable for choosing which `claude` it runs.
+/// Points at a Codex adapter executable other than the bundled one.
+pub const CODEX_ADAPTER_ENV: &str = "NAFTX_CODEX_ADAPTER";
+/// The Claude adapter's own variable for choosing which `claude` it runs.
 const CLAUDE_ENV: &str = "CLAUDE_CODE_EXECUTABLE";
-const ADAPTER_NAME: &str = "claude-agent-acp";
 /// How long the adapter has to exit by itself before its processes are killed.
 const EXIT_GRACE: Duration = Duration::from_secs(3);
 const STDERR_TAIL: usize = 4096;
@@ -46,7 +50,7 @@ const SESSION_MARKERS: &[&str] = &[
 /// A way to reach an agent that speaks ACP.
 pub trait AgentBackend: Send + Sync {
     /// Called from inside the session's tokio runtime.
-    fn connect(&self, cwd: &Path) -> Result<AgentConnection>;
+    fn connect(&self, agent: AgentKind, cwd: &Path) -> Result<AgentConnection>;
 }
 
 pub struct AgentConnection {
@@ -63,21 +67,26 @@ pub trait AgentProcess: Send {
     fn shutdown(self: Box<Self>) -> Pin<Box<dyn Future<Output = String> + Send>>;
 }
 
-/// The adapter shipped beside `naftxd`, driving the installed `claude`.
+/// The adapters shipped beside `naftxd`.
 #[derive(Debug, Default)]
-pub struct ClaudeBackend;
+pub struct BundledAdapters;
 
-impl AgentBackend for ClaudeBackend {
-    fn connect(&self, cwd: &Path) -> Result<AgentConnection> {
-        let adapter = find_adapter()?;
-        let claude = find_claude()?;
+impl AgentBackend for BundledAdapters {
+    fn connect(&self, agent: AgentKind, cwd: &Path) -> Result<AgentConnection> {
+        let adapter = find_adapter(agent)?;
+        let claude = match agent {
+            AgentKind::Claude => Some(find_claude()?),
+            AgentKind::Codex => None,
+        };
         let command = CommandWrap::with_new(&adapter, |command| {
             command
                 .current_dir(cwd)
-                .env(CLAUDE_ENV, &claude)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            if let Some(claude) = &claude {
+                command.env(CLAUDE_ENV, claude);
+            }
             for marker in SESSION_MARKERS {
                 command.env_remove(marker);
             }
@@ -103,13 +112,13 @@ fn spawn_tree(mut command: CommandWrap) -> Result<AgentConnection> {
 
     let mut child = command
         .spawn()
-        .map_err(|err| CoreError::Agent(format!("could not start Claude: {err}")))?;
+        .map_err(|err| CoreError::Agent(format!("could not start the agent: {err}")))?;
     let (Some(input), Some(output), Some(mut errors)) = (
         child.stdin().take(),
         child.stdout().take(),
         child.stderr().take(),
     ) else {
-        return Err(CoreError::Agent("could not talk to Claude".to_owned()));
+        return Err(CoreError::Agent("could not talk to the agent".to_owned()));
     };
 
     // Drained continuously so that a chatty agent can never block on it.
@@ -158,15 +167,19 @@ impl Drop for ProcessTree {
     }
 }
 
-fn find_adapter() -> Result<PathBuf> {
-    let file = format!("{ADAPTER_NAME}{EXE_SUFFIX}");
-    if let Some(chosen) = std::env::var_os(ADAPTER_ENV).filter(|value| !value.is_empty()) {
+fn find_adapter(agent: AgentKind) -> Result<PathBuf> {
+    let (name, variable, script) = match agent {
+        AgentKind::Claude => ("claude-agent-acp", ADAPTER_ENV, "fetch-claude-adapter.sh"),
+        AgentKind::Codex => ("codex-acp", CODEX_ADAPTER_ENV, "fetch-codex-adapter.sh"),
+    };
+    let file = format!("{name}{EXE_SUFFIX}");
+    if let Some(chosen) = std::env::var_os(variable).filter(|value| !value.is_empty()) {
         let chosen = PathBuf::from(chosen);
         return if chosen.is_file() {
             Ok(chosen)
         } else {
             Err(CoreError::Agent(format!(
-                "{ADAPTER_ENV} does not point to a file"
+                "{variable} does not point to a file"
             )))
         };
     }
@@ -180,8 +193,9 @@ fn find_adapter() -> Result<PathBuf> {
         .find(|candidate| candidate.is_file())
         .ok_or_else(|| {
             CoreError::Agent(format!(
-                "Claude support is missing: {file} was not found next to naftxd. \
-                 In a source checkout, run scripts/fetch-claude-adapter.sh."
+                "{} support is missing: {file} was not found next to naftxd. \
+                 In a source checkout, run scripts/{script}.",
+                agent.name()
             ))
         })
 }

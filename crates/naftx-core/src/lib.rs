@@ -11,6 +11,7 @@ pub mod db;
 pub mod error;
 pub mod fsutil;
 pub mod git;
+pub mod handoff;
 pub mod pty;
 pub mod telemetry;
 pub mod trust;
