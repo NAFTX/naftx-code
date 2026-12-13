@@ -137,11 +137,19 @@ fn relay(db: &Db, events: &broadcast::Sender<EngineEvent>, event: AgentEvent) {
         }
         AgentEvent::Turn {
             thread_id,
+            user_message_id,
             agent,
             model,
             record,
         } => {
-            let kept = db.insert_turn_log(&thread_id, agent, model.as_deref(), &record, now_ms());
+            let kept = db.insert_turn_log(
+                &thread_id,
+                &user_message_id,
+                agent,
+                model.as_deref(),
+                &record,
+                now_ms(),
+            );
             if let Err(err) = kept {
                 eprintln!("naftxd: could not keep a turn record: {err}");
             }
@@ -388,12 +396,44 @@ impl Engine {
         Ok(message)
     }
 
+    /// Hard-deletes a message and makes every agent forget the thread: a
+    /// running one is stopped, and each is asked to erase its transcripts, so
+    /// that the next session is told only what is left. Refused while the
+    /// thread's agent is working.
     pub fn delete_message(&self, thread_id: &str, id: &str) -> Result<()> {
+        let lock = self.thread_lock(thread_id);
+        let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.db.messages(thread_id)?.iter().any(|m| m.id == id) {
+            return Err(CoreError::NotFound("message"));
+        }
+        self.require_idle(thread_id)?;
+        self.agents.stop_thread(thread_id);
+        if self
+            .agents
+            .list()
+            .iter()
+            .any(|session| session.thread_id == thread_id)
+        {
+            return Err(CoreError::Busy);
+        }
+        self.forget_agent_history(thread_id, "a message was deleted")?;
         self.db.delete_message(thread_id, id)?;
         self.emit(EngineEvent::MessageDeleted {
             thread_id: thread_id.to_owned(),
             id: id.to_owned(),
         });
+        Ok(())
+    }
+
+    /// Asks the agents to erase their own transcripts of the thread. Best
+    /// effort: a failure is logged.
+    fn forget_agent_history(&self, thread_id: &str, after: &str) -> Result<()> {
+        let history = self.db.agent_sessions(thread_id)?;
+        if !history.is_empty()
+            && let Err(err) = self.agents.delete_history(&self.home, &history)
+        {
+            eprintln!("naftxd: agent history was kept after {after}: {err}");
+        }
         Ok(())
     }
 

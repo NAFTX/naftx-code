@@ -351,7 +351,11 @@ mod tests {
         assert_eq!(second.text.matches(&real).count(), 1);
         assert!(second.text.ends_with(&real));
         assert!(second.text.contains(&lookalike));
-        assert!(second.text.contains(&format!("end marker carrying {fresh}")));
+        assert!(
+            second
+                .text
+                .contains(&format!("end marker carrying {fresh}"))
+        );
     }
 
     #[test]

@@ -33,7 +33,7 @@ pub use state::{
 
 use self::connection::{Command, Opened, Reply, Resume};
 use self::turn::Shared;
-use crate::db::Role;
+use crate::db::{MessageRecord, Role};
 use crate::handoff::{Handoff, TurnRecord};
 use crate::pty::{SessionEvent, SessionInfo, SessionInterface};
 use crate::{CoreError, Result};
@@ -60,6 +60,8 @@ pub enum AgentEvent {
     /// What a finished turn did, for handing the thread to another session.
     Turn {
         thread_id: String,
+        /// The user message that opened the turn.
+        user_message_id: String,
         agent: AgentKind,
         model: Option<String>,
         record: TurnRecord,
@@ -224,13 +226,14 @@ impl AgentManager {
     }
 
     /// Sends a prompt. `record` runs only once the agent has accepted the turn,
-    /// with the note to save when earlier context goes along with it.
-    pub fn prompt<T>(
+    /// with the note to save when earlier context goes along with it, and
+    /// returns the saved user message.
+    pub fn prompt(
         &self,
         id: &str,
         text: &str,
-        record: impl FnOnce(Option<&str>) -> Result<T>,
-    ) -> Result<T> {
+        record: impl FnOnce(Option<&str>) -> Result<MessageRecord>,
+    ) -> Result<MessageRecord> {
         let session = self.session(id)?;
         let note = lock(&session.handoff).as_ref().map(|h| h.note.clone());
         let recorded = session.shared.begin(|| record(note.as_deref()))?;

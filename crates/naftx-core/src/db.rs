@@ -298,11 +298,12 @@ impl Db {
         Ok(agent.as_deref().and_then(AgentKind::parse))
     }
 
-    /// Keeps what a finished turn did, tied to the turn's user message: the
-    /// latest one in the thread. Nothing is kept if that has been deleted.
+    /// Keeps what a finished turn did, tied to the user message that opened
+    /// the turn. Nothing is kept if that has been deleted.
     pub fn insert_turn_log(
         &self,
         thread_id: &str,
+        user_message_id: &str,
         agent: AgentKind,
         model: Option<&str>,
         record: &TurnLog,
@@ -313,9 +314,15 @@ impl Db {
         self.conn().execute(
             "INSERT INTO turn_logs (thread_id, user_message_id, agent, model, record, created_at_ms)
              SELECT ?1, id, ?2, ?3, ?4, ?5 FROM messages
-             WHERE thread_id = ?1 AND role = 'user'
-             ORDER BY created_at_ms DESC, rowid DESC LIMIT 1",
-            params![thread_id, agent.as_str(), model, record, created_at_ms],
+             WHERE thread_id = ?1 AND id = ?6",
+            params![
+                thread_id,
+                agent.as_str(),
+                model,
+                record,
+                created_at_ms,
+                user_message_id
+            ],
         )?;
         Ok(())
     }
@@ -482,12 +489,39 @@ impl Db {
         self.delete_and_vacuum("DELETE FROM threads WHERE id = ?1", &[id], "thread")
     }
 
+    /// Hard-deletes a message, the record of the turn it belongs to, and the
+    /// thread's agent sessions: those still remember it, so none of them may
+    /// be resumed.
     pub fn delete_message(&self, thread_id: &str, id: &str) -> Result<()> {
-        self.delete_and_vacuum(
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        // The turn that was running when the message was written: opened at or
+        // before it, and finished at or after it.
+        tx.execute(
+            "DELETE FROM turn_logs WHERE rowid IN (
+                 SELECT log.rowid FROM turn_logs log
+                 JOIN messages opener ON opener.id = log.user_message_id
+                 JOIN messages gone ON gone.thread_id = opener.thread_id
+                 WHERE gone.id = ?1 AND gone.thread_id = ?2
+                   AND (opener.created_at_ms, opener.rowid) <= (gone.created_at_ms, gone.rowid)
+                   AND log.created_at_ms >= gone.created_at_ms
+             )",
+            params![id, thread_id],
+        )?;
+        let removed = tx.execute(
             "DELETE FROM messages WHERE id = ?1 AND thread_id = ?2",
-            &[id, thread_id],
-            "message",
-        )
+            params![id, thread_id],
+        )?;
+        if removed == 0 {
+            return Err(CoreError::NotFound("message"));
+        }
+        tx.execute(
+            "DELETE FROM agent_sessions WHERE thread_id = ?1",
+            params![thread_id],
+        )?;
+        tx.commit()?;
+        conn.execute_batch("VACUUM")?;
+        Ok(())
     }
 
     pub fn insert_device(&self, device: &DeviceRecord, token_hash: &str) -> Result<()> {
@@ -790,13 +824,13 @@ mod tests {
             }],
             plan: vec![],
         };
-        // Without a user message there is no turn to keep it for.
-        db.insert_turn_log("t", AgentKind::Codex, None, &record, 1)
+        // Without the opening message there is no turn to keep it for.
+        db.insert_turn_log("t", "m", AgentKind::Codex, None, &record, 1)
             .unwrap();
         assert!(db.turn_logs("t").unwrap().is_empty());
 
         db.insert_message(&message("m", "t", "hi")).unwrap();
-        db.insert_turn_log("t", AgentKind::Codex, Some("gpt"), &record, 3)
+        db.insert_turn_log("t", "m", AgentKind::Codex, Some("gpt"), &record, 3)
             .unwrap();
         assert_eq!(db.turn_logs("t").unwrap()[0].user_message_id, "m");
 

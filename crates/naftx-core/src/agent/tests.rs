@@ -539,6 +539,92 @@ fn switching_agents_hands_the_thread_over() {
 }
 
 #[test]
+fn deleting_a_message_stops_the_agent_from_resuming_it() {
+    let mut f = fixture(Behaviour::Normal);
+    let session = f.start();
+    assert_eq!(f.turn(&session, "NAFTX-SECRET"), TurnOutcome::Completed);
+    let secret = f.engine.messages(&f.thread).unwrap().remove(0);
+    assert_eq!(secret.body, "NAFTX-SECRET");
+
+    f.engine.delete_message(&f.thread, &secret.id).unwrap();
+    // The running agent remembers it, so it is stopped and told to forget.
+    assert!(f.engine.list_sessions().is_empty());
+    assert_eq!(
+        f.agent.received("session/delete")[0]["sessionId"],
+        "fake-claude-session-1"
+    );
+
+    let session = f.start();
+    assert!(f.agent.received("session/resume").is_empty());
+    assert_eq!(f.turn(&session, "next"), TurnOutcome::Completed);
+    assert!(!handoff(&f).contains("NAFTX-SECRET"));
+}
+
+#[test]
+fn a_message_cannot_be_deleted_while_the_agent_is_working() {
+    let f = fixture(Behaviour::Normal);
+    let session = f.start();
+    let sent = f.engine.prompt_agent(&session, "wait").unwrap();
+    f.state_when(&session, |state| state.text == "working");
+    assert!(matches!(
+        f.engine.delete_message(&f.thread, &sent.id),
+        Err(CoreError::Busy)
+    ));
+    assert!(matches!(
+        f.engine.delete_message(&f.thread, "missing"),
+        Err(CoreError::NotFound(_))
+    ));
+    assert_eq!(f.engine.list_sessions().len(), 1);
+}
+
+#[test]
+fn deleting_a_reply_forgets_what_its_turn_did() {
+    let mut f = fixture(Behaviour::Forgetful);
+    let session = f.start();
+    assert_eq!(f.turn(&session, "tools"), TurnOutcome::Completed);
+    let reply = f.engine.messages(&f.thread).unwrap().pop().unwrap();
+    assert_eq!(reply.body, "Changed it.");
+    f.engine.delete_message(&f.thread, &reply.id).unwrap();
+
+    let session = f.start();
+    assert_eq!(f.turn(&session, "next"), TurnOutcome::Completed);
+    let sent = handoff(&f);
+    assert!(sent.contains("[User]\ntools"), "{sent}");
+    assert!(!sent.contains("Edit src/lib.rs"), "{sent}");
+}
+
+#[test]
+fn a_turn_record_belongs_to_the_message_that_opened_it() {
+    let mut f = fixture(Behaviour::Forgetful);
+    let session = f.start();
+    f.engine.prompt_agent(&session, "edit").unwrap();
+    let state = f.state_when(&session, |state| !state.permissions.is_empty());
+    // Written by a person while the turn runs.
+    let aside = f
+        .engine
+        .add_message(&f.thread, Role::User, "an aside")
+        .unwrap();
+    f.engine
+        .respond_permission(&session, &state.permissions[0].id, "yes")
+        .unwrap();
+    assert_eq!(f.turn_end(), TurnOutcome::Completed);
+    f.engine.stop_session(&session).unwrap();
+
+    let session = f.start();
+    assert_eq!(f.turn(&session, "next"), TurnOutcome::Completed);
+    let sent = handoff(&f);
+    let (opening, _) = sent.split_once("[User]\nan aside").unwrap();
+    assert!(opening.contains("Write notes.txt → completed"), "{sent}");
+
+    // The aside was written during that turn, so deleting it forgets the
+    // turn's record too.
+    f.engine.delete_message(&f.thread, &aside.id).unwrap();
+    let session = f.start();
+    assert_eq!(f.turn(&session, "again"), TurnOutcome::Completed);
+    assert!(!handoff(&f).contains("Write notes.txt → completed"));
+}
+
+#[test]
 fn deleted_messages_are_never_handed_over() {
     let mut f = fixture(Behaviour::Forgetful);
     let session = f.start();

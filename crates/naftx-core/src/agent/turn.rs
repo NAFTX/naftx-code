@@ -21,7 +21,7 @@ use super::{
     PermissionChoice, PermissionPrompt, PlanEntry, PlanPriority, PlanStatus, Sink, ToolActivity,
     ToolContent, ToolKind, ToolLocation, ToolStatus, TurnOutcome,
 };
-use crate::db::Role;
+use crate::db::{MessageRecord, Role};
 use crate::handoff::{PlanSummary, ToolSummary, TurnRecord};
 use crate::{CoreError, Result};
 
@@ -52,6 +52,8 @@ struct Inner {
     /// What each tool call of this turn is about to do, by tool call id.
     details: HashMap<String, String>,
     message_id: Option<MessageId>,
+    /// The user message that opened the turn in progress.
+    opener: Option<String>,
     controls: Controls,
     cancelling: bool,
     stopping: bool,
@@ -533,7 +535,10 @@ impl Shared {
 
     /// Starts a turn, first running `record` so that nothing is saved when the
     /// agent is not free to take it.
-    pub(super) fn begin<T>(&self, record: impl FnOnce() -> Result<T>) -> Result<T> {
+    pub(super) fn begin(
+        &self,
+        record: impl FnOnce() -> Result<MessageRecord>,
+    ) -> Result<MessageRecord> {
         let mut inner = self.lock();
         if inner.state.busy || inner.stopping {
             return Err(CoreError::Busy);
@@ -541,6 +546,7 @@ impl Shared {
         // Text that arrived between turns comes before the new message.
         self.commit(&mut inner);
         let recorded = record()?;
+        inner.opener = Some(recorded.id.clone());
         inner.cancelling = false;
         inner.details.clear();
         inner.message_id = None;
@@ -589,9 +595,12 @@ impl Shared {
             self.save(inner, Role::System, notice);
         }
         let record = turn_record(&inner.state);
-        if !record.is_empty() {
+        if let Some(user_message_id) = inner.opener.take()
+            && !record.is_empty()
+        {
             (self.sink)(AgentEvent::Turn {
                 thread_id: inner.state.thread_id.clone(),
+                user_message_id,
                 agent: self.agent,
                 model: inner.state.settings.model().map(str::to_owned),
                 record,
