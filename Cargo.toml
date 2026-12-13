@@ -6,6 +6,7 @@ members = [
     "crates/naftx-protocol",
     "crates/naftx-ffi",
     "crates/naftx-desktop",
+    "crates/naftx-terminal-view",
     "crates/naftx-cli",
 ]
 
