@@ -148,7 +148,7 @@ impl AgentManager {
     ) -> Result<SessionInfo> {
         match self.running(thread_id) {
             Some((running, info)) if running == agent => return Ok(info),
-            Some(_) => self.stop_thread(thread_id),
+            Some(_) => self.stop_matching(|info| info.thread_id == thread_id)?,
             None => {}
         }
 
@@ -291,19 +291,22 @@ impl AgentManager {
     /// Stops a session and waits for it to end.
     pub fn stop(&self, id: &str) -> Result<()> {
         self.session(id)?;
-        self.stop_matching(|info| info.id == id);
-        Ok(())
+        self.stop_matching(|info| info.id == id)
     }
 
     pub fn stop_thread(&self, thread_id: &str) {
-        self.stop_matching(|info| info.thread_id == thread_id);
+        if let Err(err) = self.stop_matching(|info| info.thread_id == thread_id) {
+            eprintln!("naftxd: {err}");
+        }
     }
 
     pub fn stop_all(&self) {
-        self.stop_matching(|_| true);
+        if let Err(err) = self.stop_matching(|_| true) {
+            eprintln!("naftxd: {err}");
+        }
     }
 
-    fn stop_matching(&self, matches: impl Fn(&SessionInfo) -> bool) {
+    fn stop_matching(&self, matches: impl Fn(&SessionInfo) -> bool) -> Result<()> {
         for session in lock(&self.sessions).values() {
             if matches(&session.info) {
                 session.shared.stopping();
@@ -311,9 +314,15 @@ impl AgentManager {
             }
         }
         let deadline = Instant::now() + STOP_TIMEOUT;
-        while Instant::now() < deadline && lock(&self.sessions).values().any(|s| matches(&s.info)) {
+        while lock(&self.sessions).values().any(|s| matches(&s.info)) {
+            if Instant::now() >= deadline {
+                return Err(CoreError::Agent(
+                    "The previous agent did not stop in time. No replacement was started.".into(),
+                ));
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
+        Ok(())
     }
 
     /// Asks each agent to erase its own transcripts of the given sessions.
