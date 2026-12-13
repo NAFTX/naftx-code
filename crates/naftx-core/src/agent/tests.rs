@@ -490,7 +490,9 @@ fn a_lost_conversation_is_handed_over_from_the_thread() {
         let sent = handoff(&f);
         assert!(sent.contains("[User]\nhi"), "{lose}: {sent}");
         assert!(sent.contains("[Claude (small)]\nHello, world."), "{sent}");
-        assert!(sent.ends_with(&format!("{FOOTER}\n\nnext")), "{sent}");
+        let (history, after) = sent.rsplit_once(FOOTER).unwrap();
+        assert!(history.starts_with(HEADER));
+        assert!(after.ends_with("===\n\nnext"), "{sent}");
         // Only the first prompt carries it, and the user's message stays theirs.
         assert_eq!(f.turn(&session, "more"), TurnOutcome::Completed);
         assert_eq!(f.agent.prompts().last().unwrap(), "more");
