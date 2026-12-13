@@ -8,7 +8,9 @@ use gpui::{
     ParentElement as _, Render, Styled as _, Subscription, Window, div,
 };
 use naftx_protocol::client::{Client, ClientError};
-use naftx_protocol::{AgentKind, Message, SessionInterface};
+use naftx_protocol::{
+    AgentKind, Message, ProjectInspection, ProjectUntrustedError, SessionInterface,
+};
 
 use crate::backend::Update;
 use crate::keymap::{FocusNext, FocusPrev, ToggleDiffPanel, ToggleSidebar, ToggleTerminalDrawer};
@@ -16,6 +18,21 @@ use crate::state::{Effect, ListChange, ShownMessages, ViewState};
 use crate::ui::list::MessageList;
 use crate::ui::text_input::{TextInputEvent, TextInputState};
 use crate::{theme, views};
+
+/// What was blocked by an untrusted project and should be retried after trusting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingStart {
+    Agent { thread_id: String },
+}
+
+/// Active modal asking the user to trust a project before starting a session.
+pub struct TrustPrompt {
+    pub project_path: String,
+    pub inspection: ProjectInspection,
+    pub retry: PendingStart,
+    pub cancel_focus: FocusHandle,
+    pub trusting: bool,
+}
 
 /// A message box. Each thread has its own, so that unsent text, the cursor and
 /// undo history stay with the thread they were typed in.
@@ -45,6 +62,8 @@ pub struct Shell {
     pub deleting: HashSet<String>,
     /// Project path whose sidebar context menu is open.
     pub project_menu: Option<String>,
+    /// Active project trust modal, shown on 403 `project_untrusted`.
+    pub trust_prompt: Option<TrustPrompt>,
     /// Panel visibility toggles (`mod+B`, `mod+D`, `mod+J`).
     pub sidebar_open: bool,
     pub diff_open: bool,
@@ -100,6 +119,7 @@ impl Shell {
             confirm_delete_thread: None,
             deleting: HashSet::new(),
             project_menu: None,
+            trust_prompt: None,
             sidebar_open: true,
             diff_open: false,
             terminal_open: false,
@@ -297,8 +317,19 @@ impl Shell {
 
     /// Starts Claude for the selected thread.
     pub fn start_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(client), Some(thread_id)) = (self.client.clone(), self.state.selected.clone())
-        else {
+        let Some(thread_id) = self.state.selected.clone() else {
+            return;
+        };
+        self.start_agent_for(thread_id, window, cx);
+    }
+
+    pub fn start_agent_for(
+        &mut self,
+        thread_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.clone() else {
             return;
         };
         if self.starting.is_some() {
@@ -306,6 +337,7 @@ impl Shell {
         }
         self.starting = Some(thread_id.clone());
         self.notice = None;
+        let retry_thread = thread_id.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
@@ -320,9 +352,99 @@ impl Shell {
                         this.state.add_session(session);
                         this.load_agent(id, window, cx);
                     }
-                    Err(err) => this.notice = Some(err.to_string()),
+                    Err(err) => this.handle_start_error(
+                        err,
+                        PendingStart::Agent {
+                            thread_id: retry_thread,
+                        },
+                        window,
+                        cx,
+                    ),
                 }
                 this.sync(window, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn handle_start_error(
+        &mut self,
+        err: ClientError,
+        retry: PendingStart,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(untrusted) = err.project_untrusted() {
+            self.open_trust_prompt(untrusted.clone(), retry, window, cx);
+        } else {
+            self.notice = Some(err.to_string());
+        }
+    }
+
+    pub fn open_trust_prompt(
+        &mut self,
+        untrusted: ProjectUntrustedError,
+        retry: PendingStart,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cancel_focus = cx.focus_handle().tab_stop(true);
+        window.focus(&cancel_focus, cx);
+        self.notice = None;
+        self.trust_prompt = Some(TrustPrompt {
+            project_path: untrusted.project_path,
+            inspection: untrusted.inspection,
+            retry,
+            cancel_focus,
+            trusting: false,
+        });
+        cx.notify();
+    }
+
+    pub fn dismiss_trust_prompt(&mut self, cx: &mut Context<Self>) {
+        self.trust_prompt = None;
+        cx.notify();
+    }
+
+    pub fn confirm_trust_and_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = self.trust_prompt.as_mut() else {
+            return;
+        };
+        if prompt.trusting {
+            return;
+        }
+        let project_path = prompt.project_path.clone();
+        let retry = prompt.retry.clone();
+        let Some(client) = self.client.clone() else {
+            prompt.trusting = true;
+            cx.notify();
+            return;
+        };
+        prompt.trusting = true;
+        self.notice = None;
+        cx.spawn_in(window, async move |this, cx| {
+            let path = project_path.clone();
+            let result = cx
+                .background_spawn(async move { client.trust_project(&path) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(trusted) => {
+                    this.state.trusted_projects.insert(trusted.project_path);
+                    this.trust_prompt = None;
+                    match retry {
+                        PendingStart::Agent { thread_id } => {
+                            this.start_agent_for(thread_id, window, cx)
+                        }
+                    }
+                }
+                Err(err) => {
+                    if let Some(prompt) = this.trust_prompt.as_mut() {
+                        prompt.trusting = false;
+                    }
+                    this.notice = Some(err.to_string());
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -661,6 +783,10 @@ impl Render for Shell {
             .state
             .needs_privacy_prompt()
             .then(|| views::privacy::modal(self, cx));
+        let trust = self
+            .trust_prompt
+            .as_ref()
+            .map(|prompt| views::trust::modal(prompt, self.notice.as_deref(), cx));
         div()
             .relative()
             .flex()
@@ -677,6 +803,7 @@ impl Render for Shell {
             .children(sidebar)
             .child(conversation)
             .children(inspector)
+            .children(trust)
             .children(prompt)
     }
 }

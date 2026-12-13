@@ -5,6 +5,7 @@ pub mod conversation;
 pub mod inspector;
 pub mod privacy;
 pub mod sidebar;
+pub mod trust;
 
 use gpui::{Div, ParentElement as _, SharedString, Styled as _, div};
 

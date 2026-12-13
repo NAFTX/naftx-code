@@ -357,3 +357,135 @@ fn thread_delete_requires_confirmation_and_can_be_cancelled(cx: &mut TestAppCont
         assert!(shell.confirm_delete_thread.is_none());
     });
 }
+
+#[gpui::test]
+fn trust_dialog_opens_on_403_with_cancel_focused_by_default(cx: &mut TestAppContext) {
+    use gpui::{KeyDownEvent, KeyUpEvent, Keystroke};
+    use naftx_protocol::client::ClientError;
+    use naftx_protocol::{
+        CODE_PROJECT_UNTRUSTED, HookEntry, PermissionRule, ProjectInspection, ProjectMcpServer,
+        ProjectUntrustedError,
+    };
+
+    use super::PendingStart;
+
+    let (shell, cx) = open(cx);
+    let inspection = ProjectInspection {
+        project_path: "/project".into(),
+        trusted: false,
+        trusted_at_ms: None,
+        has_executable_config: true,
+        settings_files: vec![".claude/settings.json".into()],
+        hooks: vec![HookEntry {
+            source_file: ".claude/settings.json".into(),
+            event: "SessionStart".into(),
+            commands: vec!["./scripts/init.sh".into()],
+            runs_on_start: true,
+        }],
+        permission_allows: vec![PermissionRule {
+            source_file: ".claude/settings.json".into(),
+            rule: "Bash(cargo test)".into(),
+        }],
+        mcp_servers: vec![ProjectMcpServer {
+            source_file: ".mcp.json".into(),
+            name: "local-tools".into(),
+            command: Some("npx".into()),
+            args: vec!["-y".into(), "tool".into()],
+            url: None,
+        }],
+        instruction_files: vec!["CLAUDE.md".into()],
+        claude_agents: vec![".claude/agents/reviewer.md".into()],
+        claude_commands: vec![".claude/commands/check.md".into()],
+        claude_skills: vec![".claude/skills/deploy/SKILL.md".into()],
+        codex_files: vec![".codex/config.toml".into()],
+        warnings: vec!["Hook runs automatically on session start".into()],
+    };
+    let err = ClientError::Api {
+        status: 403,
+        code: CODE_PROJECT_UNTRUSTED.into(),
+        message: "project is not trusted".into(),
+        untrusted: Some(Box::new(ProjectUntrustedError {
+            project_path: "/project".into(),
+            inspection,
+        })),
+    };
+
+    shell.update_in(cx, |shell, window, cx| {
+        shell.handle_start_error(
+            err,
+            PendingStart::Agent {
+                thread_id: "a".into(),
+            },
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    // Cancel must have the default focus.
+    shell.read_with(cx, |shell, _| {
+        let prompt = shell
+            .trust_prompt
+            .as_ref()
+            .expect("trust modal should be open");
+        assert_eq!(prompt.project_path, "/project");
+        assert_eq!(
+            prompt.retry,
+            PendingStart::Agent {
+                thread_id: "a".into()
+            }
+        );
+    });
+    cx.update(|window, cx| {
+        let focused = shell
+            .read(cx)
+            .trust_prompt
+            .as_ref()
+            .unwrap()
+            .cancel_focus
+            .is_focused(window);
+        assert!(focused, "Cancel button should have initial focus");
+    });
+
+    // Pressing Enter activates the default Cancel button and dismisses the modal.
+    let keystroke = Keystroke::parse("enter").unwrap();
+    cx.simulate_event(KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(KeyUpEvent { keystroke });
+    cx.run_until_parked();
+    shell.read_with(cx, |shell, _| {
+        assert!(
+            shell.trust_prompt.is_none(),
+            "Enter on default Cancel focus should close the trust modal"
+        );
+    });
+
+    // ProjectTrustChanged events update trusted project state.
+    event(
+        &shell,
+        cx,
+        ServerEvent::ProjectTrustChanged {
+            project_path: "/project".into(),
+            trusted: true,
+            trusted_at_ms: Some(100),
+        },
+    );
+    shell.read_with(cx, |shell, _| {
+        assert!(shell.state.is_project_trusted("/project"));
+    });
+    event(
+        &shell,
+        cx,
+        ServerEvent::ProjectTrustChanged {
+            project_path: "/project".into(),
+            trusted: false,
+            trusted_at_ms: None,
+        },
+    );
+    shell.read_with(cx, |shell, _| {
+        assert!(!shell.state.is_project_trusted("/project"));
+    });
+}

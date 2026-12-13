@@ -71,7 +71,6 @@ impl Button {
 
     /// Uses a caller-owned focus handle (for example, to give a dialog button
     /// initial focus).
-    #[allow(dead_code)]
     pub fn focus_handle(mut self, handle: FocusHandle) -> Self {
         self.focus_handle = Some(handle);
         self
