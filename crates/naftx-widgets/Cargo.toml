@@ -1,0 +1,27 @@
+[package]
+name = "naftx-widgets"
+description = "gpui rendering widgets for NAFTX Code chat and diff panes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# A renderer crate. It takes plain data and must not depend on naftx-core,
+# git2, portable-pty, rusqlite, or keyring (enforced by tests/boundaries.rs).
+[dependencies]
+gpui.workspace = true
+pulldown-cmark = "=0.13.6"
+serde.workspace = true
+# Bundled Sublime syntaxes, pure-Rust regex (no Oniguruma C build).
+syntect = { version = "=5.3.0", default-features = false, features = ["default-fancy"] }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+gpui_platform = "=0.3.0"
+serde_json.workspace = true

@@ -7,6 +7,7 @@ members = [
     "crates/naftx-ffi",
     "crates/naftx-desktop",
     "crates/naftx-cli",
+    "crates/naftx-widgets",
 ]
 
 [workspace.package]
@@ -28,6 +29,7 @@ naftx-extensions = { path = "crates/naftx-extensions" }
 naftx-protocol = { path = "crates/naftx-protocol", default-features = false }
 
 # Load-bearing dependencies: exact pins. Bump deliberately, one at a time.
+gpui = "=0.3.0"
 gpui-kit = "=0.12.0"
 rusqlite = { version = "=0.43.0", features = ["bundled"] }
 portable-pty = "=0.9.0"
