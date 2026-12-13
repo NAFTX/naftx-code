@@ -1,54 +1,33 @@
 //! Center pane: the selected thread's messages, its agent and the composer.
 
 use gpui::{AnyElement, Context, IntoElement, ParentElement as _, Styled as _, div};
-use naftx_protocol::{Message, Role};
 
 use super::agent;
+use super::chat::{composer_bar, header, message};
 use crate::app::Shell;
 use crate::state::Connection;
 use crate::theme;
 use crate::ui::button::Button;
 use crate::ui::text_input::TextInput;
 
-fn bubble(message: &Message) -> AnyElement {
-    let (author, outline) = match message.role {
-        Role::User => ("You", theme::ACCENT),
-        Role::Agent => ("Claude", theme::BORDER),
-        // Notes about what happened, kept visually quiet.
-        Role::System => return super::label(message.body.clone()).into_any_element(),
-    };
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .p_3()
-        .rounded_md()
-        .bg(theme::color(theme::PANEL))
-        .border_1()
-        .border_color(theme::color(outline))
-        .child(super::label(author))
-        .child(div().text_sm().child(message.body.clone()))
-        .into_any_element()
-}
-
 /// The messages, in a virtual list that stays at the newest one.
 fn transcript(shell: &Shell, cx: &mut Context<Shell>) -> AnyElement {
     let view = cx.entity();
     shell
         .scroller
-        .render(
-            move |index, _, cx| match view.read(cx).state.messages.get(index) {
-                Some(message) => bubble(message),
+        .render(move |index, _, cx| {
+            let shell = view.read(cx);
+            match shell.state.messages.get(index) {
+                Some(msg) => message::row(shell, msg),
                 // The row after the messages is the agent's turn in progress.
                 None => agent::turn(&view, cx),
-            },
-        )
+            }
+        })
         .into_any_element()
 }
 
 pub fn pane(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement + use<> {
     let thread = shell.state.selected_thread();
-    let title = thread.map_or("No thread selected", |thread| thread.title.as_str());
     let ready = thread.is_some()
         && shell.state.connection == Connection::Online
         && !shell.state.needs_privacy_prompt();
@@ -58,10 +37,8 @@ pub fn pane(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement + use<> 
         "Create a thread, or run `naftx .` inside a project."
     };
     let replying = shell.state.live_turn().is_some_and(|turn| turn.busy);
-    let note = (thread.is_some() && shell.state.selected_agent().is_none())
-        .then_some("Messages are saved as notes. Start Claude to get replies.");
-    let control = agent::control(shell, ready, cx);
-    let title = title.to_owned();
+    let header_bar = header::bar(shell, ready, cx);
+    let controls = composer_bar::section(shell, ready, cx);
     let empty = shell.state.messages.is_empty() && shell.state.live_turn().is_none();
     let messages = if empty {
         div().p_4().child(super::label(hint)).into_any_element()
@@ -75,18 +52,7 @@ pub fn pane(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement + use<> 
         .flex_1()
         .min_w_0()
         .h_full()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_4()
-                .py_2()
-                .border_b_1()
-                .border_color(theme::color(theme::BORDER))
-                .child(div().flex_1().min_w_0().truncate().child(title))
-                .children(control),
-        )
+        .child(header_bar)
         .child(div().flex_1().min_h_0().child(messages))
         .children(shell.notice.as_ref().map(|notice| {
             div()
@@ -100,11 +66,10 @@ pub fn pane(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement + use<> 
             div()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap_2()
                 .p_3()
                 .border_t_1()
                 .border_color(theme::color(theme::BORDER))
-                .children(note.map(super::label))
                 .child(
                     div()
                         .flex()
@@ -116,7 +81,7 @@ pub fn pane(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement + use<> 
                         )
                         .child(if replying {
                             Button::new("cancel-reply")
-                                .label("Stop reply")
+                                .label("Stop")
                                 .ghost()
                                 .disabled(!ready)
                                 .on_click(
@@ -135,6 +100,7 @@ pub fn pane(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement + use<> 
                                     }),
                                 )
                         }),
-                ),
+                )
+                .child(controls),
         )
 }

@@ -148,10 +148,20 @@ impl ViewState {
         self.agent_session(self.selected.as_deref()?)
     }
 
+    /// The selected thread's agent state, whether idle or mid-turn.
+    pub fn selected_agent_state(&self) -> Option<&AgentState> {
+        self.agents.get(&self.selected_agent()?.id)
+    }
+
     /// The selected thread's agent turn, if there is anything of it to show.
     pub fn live_turn(&self) -> Option<&AgentState> {
-        let state = self.agents.get(&self.selected_agent()?.id)?;
-        let visible = state.busy || !state.text.is_empty() || !state.permissions.is_empty();
+        let state = self.selected_agent_state()?;
+        let visible = state.busy
+            || !state.text.is_empty()
+            || !state.thought.is_empty()
+            || !state.tools.is_empty()
+            || !state.plan.is_empty()
+            || !state.permissions.is_empty();
         visible.then_some(state)
     }
 
