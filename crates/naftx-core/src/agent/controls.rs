@@ -23,6 +23,7 @@ pub(super) enum ControlChange {
     /// Its options, in full, as it now has them.
     Options(Vec<SessionConfigOption>),
     Mode(String),
+    Settings(AgentSettings),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -140,6 +141,7 @@ impl Controls {
 
     pub(super) fn apply(&mut self, change: ControlChange) {
         match change {
+            ControlChange::Settings(settings) => self.settings = settings,
             ControlChange::Options(options) => self.absorb_options(&options),
             ControlChange::Mode(mode) => self.settings.mode = Some(mode),
         }
