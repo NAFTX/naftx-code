@@ -614,6 +614,10 @@ impl Shared {
         self.lock().stopping = true;
     }
 
+    pub(super) fn is_stopping(&self) -> bool {
+        self.lock().stopping
+    }
+
     /// Settles everything once the agent is gone.
     pub(super) fn close(&self) {
         let mut inner = self.lock();

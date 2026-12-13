@@ -14,7 +14,9 @@
 //! - anything else is answered in two chunks.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
@@ -45,6 +47,8 @@ pub struct FakeAgent {
     log: Arc<Mutex<Vec<Value>>>,
     /// Sessions it still knows, across connections.
     sessions: Arc<Mutex<Vec<String>>>,
+    /// While set, its processes do not exit.
+    lingering: Arc<AtomicBool>,
 }
 
 impl FakeAgent {
@@ -85,6 +89,11 @@ impl FakeAgent {
             .clear();
     }
 
+    /// Keeps its processes from exiting, or lets them go.
+    pub fn linger(&self, linger: bool) {
+        self.lingering.store(linger, Ordering::SeqCst);
+    }
+
     fn record(&self, message: Value) {
         self.log
             .lock()
@@ -110,18 +119,23 @@ impl AgentBackend for FakeAgent {
         Ok(AgentConnection {
             input: Box::new(input),
             output: Box::new(output),
-            process: Box::new(NoProcess),
+            process: Box::new(NoProcess(self.lingering.clone())),
         })
     }
 }
 
-struct NoProcess;
+struct NoProcess(Arc<AtomicBool>);
 
 impl AgentProcess for NoProcess {
     fn shutdown(
         self: Box<Self>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>> {
-        Box::pin(async { String::new() })
+        Box::pin(async move {
+            while self.0.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            String::new()
+        })
     }
 }
 

@@ -407,13 +407,7 @@ impl Engine {
             return Err(CoreError::NotFound("message"));
         }
         self.require_idle(thread_id)?;
-        self.agents.stop_thread(thread_id);
-        if self
-            .agents
-            .list()
-            .iter()
-            .any(|session| session.thread_id == thread_id)
-        {
+        if !self.agents.stop_thread(thread_id) {
             return Err(CoreError::Busy);
         }
         self.forget_agent_history(thread_id, "a message was deleted")?;
@@ -556,6 +550,11 @@ impl Engine {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_stop_timeout(&mut self, timeout: std::time::Duration) {
+        self.agents.set_stop_timeout(timeout);
+    }
+
     /// Terminal sessions: raw input and resizing.
     pub fn sessions(&self) -> &SessionManager {
         &self.sessions
@@ -572,7 +571,7 @@ impl Engine {
         let lock = self.thread_lock(thread_id);
         let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         let (thread_id, worktree) = self.trusted_worktree_for(thread_id)?;
-        if let Some((running, info)) = self.agents.running(&thread_id)
+        if let Some((running, info, false)) = self.agents.running(&thread_id)
             && running == agent
         {
             return Ok(info);

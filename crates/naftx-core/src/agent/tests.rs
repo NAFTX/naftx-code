@@ -625,6 +625,33 @@ fn a_turn_record_belongs_to_the_message_that_opened_it() {
 }
 
 #[test]
+fn a_second_agent_waits_for_the_first_to_end() {
+    let mut f = fixture(Behaviour::Normal);
+    f.engine.set_stop_timeout(Duration::from_millis(200));
+    let claude = f.start();
+    f.agent.linger(true);
+
+    assert!(matches!(
+        f.engine.start_agent(&f.thread, AgentKind::Codex),
+        Err(CoreError::Busy)
+    ));
+    // Nor is the stopping one handed out again.
+    assert!(matches!(
+        f.engine.start_agent(&f.thread, AgentKind::Claude),
+        Err(CoreError::Busy)
+    ));
+    assert_eq!(f.agent.received("connect").len(), 1);
+    let sessions = f.engine.list_sessions();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].id, claude);
+
+    f.agent.linger(false);
+    let codex = f.start_as(AgentKind::Codex);
+    assert_eq!(f.engine.list_sessions().len(), 1);
+    assert_eq!(f.turn(&codex, "hi"), TurnOutcome::Completed);
+}
+
+#[test]
 fn deleted_messages_are_never_handed_over() {
     let mut f = fixture(Behaviour::Forgetful);
     let session = f.start();

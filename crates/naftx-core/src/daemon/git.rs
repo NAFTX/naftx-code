@@ -297,13 +297,7 @@ impl Engine {
         let (thread_id, worktree) = self.existing_worktree(thread_id)?;
         self.require_idle(&thread_id)?;
         let record = self.db.turn(&thread_id, turn)?;
-        self.agents.stop_thread(&thread_id);
-        if self
-            .agents
-            .list()
-            .iter()
-            .any(|session| session.thread_id == thread_id)
-        {
+        if !self.agents.stop_thread(&thread_id) {
             return Err(CoreError::Busy);
         }
         git::restore(&worktree, &record.start_commit)?;

@@ -104,6 +104,8 @@ pub struct AgentManager {
     backend: Arc<dyn AgentBackend>,
     sessions: Registry,
     sink: Sink,
+    /// How long a stopped session has to end.
+    stop_timeout: Duration,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -126,20 +128,35 @@ impl AgentManager {
             backend,
             sessions: Registry::default(),
             sink: Arc::new(sink),
+            stop_timeout: STOP_TIMEOUT,
         }
     }
 
-    /// The agent the thread has running, if any.
-    pub fn running(&self, thread_id: &str) -> Option<(AgentKind, SessionInfo)> {
-        lock(&self.sessions)
+    #[cfg(test)]
+    pub(crate) fn set_stop_timeout(&mut self, timeout: Duration) {
+        self.stop_timeout = timeout;
+    }
+
+    /// The agent the thread has running, if any, and whether it has been told
+    /// to stop. A thread never has more than one.
+    pub fn running(&self, thread_id: &str) -> Option<(AgentKind, SessionInfo, bool)> {
+        let sessions = lock(&self.sessions);
+        let mut matching = sessions
             .values()
-            .find(|session| session.info.thread_id == thread_id)
-            .map(|session| (session.agent, session.info.clone()))
+            .filter(|session| session.info.thread_id == thread_id);
+        let session = matching.next()?;
+        debug_assert!(matching.next().is_none(), "two agents for one thread");
+        Some((
+            session.agent,
+            session.info.clone(),
+            session.shared.is_stopping(),
+        ))
     }
 
     /// Starts an agent in `cwd`, or returns the one the thread already has.
     /// A thread runs one agent at a time: one of another kind is stopped
-    /// first. Blocks until it is ready for a prompt.
+    /// first, and nothing starts until it has ended. Blocks until it is ready
+    /// for a prompt.
     ///
     /// Callers must not start the same thread's agent concurrently.
     pub fn start(
@@ -150,9 +167,11 @@ impl AgentManager {
         plan: StartPlan,
     ) -> Result<SessionInfo> {
         match self.running(thread_id) {
-            Some((running, info)) if running == agent => return Ok(info),
-            Some(_) => self.stop_thread(thread_id),
-            None => {}
+            Some((running, info, false)) if running == agent => return Ok(info),
+            // Still alive past its deadline: a second agent must not join it
+            // in the worktree.
+            Some(_) if !self.stop_thread(thread_id) => return Err(CoreError::Busy),
+            Some(_) | None => {}
         }
 
         let info = SessionInfo {
@@ -299,23 +318,32 @@ impl AgentManager {
         Ok(())
     }
 
-    pub fn stop_thread(&self, thread_id: &str) {
-        self.stop_matching(|info| info.thread_id == thread_id);
+    /// Stops the thread's agent. `false` if it had not ended in time; it stays
+    /// told to stop.
+    pub fn stop_thread(&self, thread_id: &str) -> bool {
+        self.stop_matching(|info| info.thread_id == thread_id)
     }
 
     pub fn stop_all(&self) {
         self.stop_matching(|_| true);
     }
 
-    fn stop_matching(&self, matches: impl Fn(&SessionInfo) -> bool) {
+    /// Returns whether every matching session ended before the deadline.
+    fn stop_matching(&self, matches: impl Fn(&SessionInfo) -> bool) -> bool {
         for session in lock(&self.sessions).values() {
             if matches(&session.info) {
                 session.shared.stopping();
                 let _ = session.commands.send(Command::Stop);
             }
         }
-        let deadline = Instant::now() + STOP_TIMEOUT;
-        while Instant::now() < deadline && lock(&self.sessions).values().any(|s| matches(&s.info)) {
+        let deadline = Instant::now() + self.stop_timeout;
+        loop {
+            if !lock(&self.sessions).values().any(|s| matches(&s.info)) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -403,7 +431,17 @@ impl SessionTask {
                     // A continued conversation needs no reminder.
                     handoff: Mutex::new(handoff.filter(|_| !opened.resumed)),
                 };
-                lock(&self.sessions).insert(self.info.id.clone(), Arc::new(session));
+                {
+                    let mut sessions = lock(&self.sessions);
+                    if sessions
+                        .values()
+                        .any(|other| other.info.thread_id == self.info.thread_id)
+                    {
+                        let _ = ready.send(Err(CoreError::Busy));
+                        return false;
+                    }
+                    sessions.insert(self.info.id.clone(), Arc::new(session));
+                }
                 (self.sink)(AgentEvent::Session(SessionEvent::Started(
                     self.info.clone(),
                 )));
