@@ -8,6 +8,7 @@ members = [
     "crates/naftx-desktop",
     "crates/naftx-terminal-view",
     "crates/naftx-cli",
+    "crates/naftx-widgets",
 ]
 
 [workspace.package]
