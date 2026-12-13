@@ -146,7 +146,7 @@ pub struct PlanEntry {
 /// and does not change anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModePreset {
-    /// Uses the agent?s supervised policy. Codex may allow safe operations.
+    /// Uses the agent's supervised policy. Codex may allow safe operations.
     Supervised,
     AutoAcceptEdits,
     /// Acts without asking.
