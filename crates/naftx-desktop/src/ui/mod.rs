@@ -8,5 +8,5 @@ use gpui::App;
 
 /// Call once at startup, before opening a window.
 pub fn init(cx: &mut App) {
-    text_input::bind_keys(cx);
+    crate::keymap::bind_keys(cx);
 }

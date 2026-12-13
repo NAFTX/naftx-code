@@ -4082,6 +4082,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "naftx-protocol",
+ "naftx-terminal-view",
  "naftx-widgets",
  "unicode-segmentation",
 ]

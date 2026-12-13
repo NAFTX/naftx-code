@@ -12,6 +12,7 @@ const HISTORY: usize = 200;
 struct Snapshot {
     text: String,
     selection: Range<usize>,
+    reversed: bool,
 }
 
 #[derive(Default)]
@@ -69,6 +70,17 @@ impl Buffer {
         self.set_selection(end..end, false);
     }
 
+    /// Clears the buffer and resets undo/redo history (used when a message is sent).
+    pub fn clear_and_reset_history(&mut self) {
+        self.text.clear();
+        self.selection = 0..0;
+        self.reversed = false;
+        self.marked = None;
+        self.undo.clear();
+        self.redo.clear();
+        self.typing = false;
+    }
+
     pub fn move_to(&mut self, offset: usize) {
         self.set_selection(offset..offset, false);
     }
@@ -113,6 +125,72 @@ impl Buffer {
         self.selection = end..end;
         self.reversed = false;
         self.marked = None;
+    }
+
+    /// Inserts pasted text as its own undo step, never merging with adjacent
+    /// typing.
+    pub fn paste(&mut self, new_text: &str) {
+        self.snap_selection_to_graphemes();
+        let range = self.target(None);
+        if self.marked.is_none() {
+            self.record(false);
+        }
+        self.splice(range.clone(), new_text);
+        let end = range.start + new_text.len();
+        self.selection = end..end;
+        self.reversed = false;
+        self.marked = None;
+        self.typing = false;
+    }
+
+    /// Snaps the current selection or caret to grapheme cluster boundaries so
+    /// user edits never split a combining sequence.
+    pub fn snap_selection_to_graphemes(&mut self) {
+        if self.selection.is_empty() {
+            let end = self.grapheme_end(self.selection.start);
+            self.selection = end..end;
+        } else {
+            let start = self.grapheme_start(self.selection.start);
+            let end = self.grapheme_end(self.selection.end);
+            self.selection = start..end;
+        }
+    }
+
+    /// The start of the grapheme cluster containing `offset`, or `offset` if
+    /// it is already on a grapheme boundary.
+    pub fn grapheme_start(&self, offset: usize) -> usize {
+        let offset = self.clamp(offset);
+        if offset == 0 || offset == self.text.len() {
+            return offset;
+        }
+        for (index, grapheme) in self.text.grapheme_indices(true) {
+            if offset == index {
+                return offset;
+            }
+            if offset < index + grapheme.len() {
+                return index;
+            }
+        }
+        self.text.len()
+    }
+
+    /// The end of the grapheme cluster containing `offset`, or `offset` if
+    /// it is already on a grapheme boundary.
+    pub fn grapheme_end(&self, offset: usize) -> usize {
+        let offset = self.clamp(offset);
+        if offset == 0 || offset == self.text.len() {
+            return offset;
+        }
+        for (index, grapheme) in self.text.grapheme_indices(true) {
+            if offset == index {
+                return offset;
+            }
+            let end = index + grapheme.len();
+            if offset < end {
+                return end;
+            }
+        }
+        self.text.len()
     }
 
     /// Replaces text as [`replace`](Self::replace) does, but keeps the new text
@@ -194,7 +272,16 @@ impl Buffer {
     }
 
     pub fn utf8_to_utf16(&self, offset: usize) -> usize {
+        let offset = self.clamp(offset);
         self.text[..offset].encode_utf16().count()
+    }
+
+    /// Converts a UTF-8 byte offset to UTF-16 code units, returning `None` if
+    /// `offset` is out of range or not on a character boundary.
+    pub fn checked_utf8_to_utf16(&self, offset: usize) -> Option<usize> {
+        self.text
+            .get(..offset)
+            .map(|prefix| prefix.encode_utf16().count())
     }
 
     pub fn utf16_to_utf8(&self, offset: usize) -> usize {
@@ -225,6 +312,7 @@ impl Buffer {
             self.undo.push(Snapshot {
                 text: self.text.clone(),
                 selection: self.selection.clone(),
+                reversed: self.reversed,
             });
             if self.undo.len() > HISTORY {
                 self.undo.remove(0);
@@ -238,9 +326,10 @@ impl Buffer {
         let current = Snapshot {
             text: std::mem::replace(&mut self.text, snapshot.text),
             selection: self.selection.clone(),
+            reversed: self.reversed,
         };
         self.marked = None;
-        self.set_selection(snapshot.selection, false);
+        self.set_selection(snapshot.selection, snapshot.reversed);
         current
     }
 
@@ -336,5 +425,53 @@ mod tests {
         assert_eq!((buffer.text(), buffer.marked()), ("a漢", None));
         buffer.undo();
         assert_eq!(buffer.text(), "a");
+    }
+
+    #[test]
+    fn checked_utf8_to_utf16_rejects_invalid_offsets() {
+        let buffer = typed("e🙂");
+        assert_eq!(buffer.checked_utf8_to_utf16(0), Some(0));
+        assert_eq!(buffer.checked_utf8_to_utf16(1), Some(1));
+        assert_eq!(buffer.checked_utf8_to_utf16(5), Some(3));
+        // Inside the 4-byte emoji (not a char boundary) and past the end.
+        assert_eq!(buffer.checked_utf8_to_utf16(2), None);
+        assert_eq!(buffer.checked_utf8_to_utf16(99), None);
+    }
+
+    #[test]
+    fn paste_is_its_own_undo_step_and_undo_keeps_selection_direction() {
+        let mut buffer = typed("hello");
+        buffer.paste("world");
+        buffer.replace(None, "!");
+        assert_eq!(buffer.text(), "helloworld!");
+        assert!(buffer.undo());
+        assert_eq!(buffer.text(), "helloworld");
+        assert!(buffer.undo());
+        assert_eq!(buffer.text(), "hello");
+        assert!(buffer.undo());
+        assert_eq!(buffer.text(), "");
+
+        // Reversed selection direction is preserved across undo/redo.
+        let mut buf = typed("abcd");
+        buf.move_to(4);
+        buf.select_to(1);
+        assert!(buf.is_reversed());
+        assert_eq!(buf.cursor(), 1);
+        buf.replace(None, "");
+        assert_eq!(buf.text(), "a");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "abcd");
+        assert_eq!(buf.selection(), 1..4);
+        assert!(buf.is_reversed());
+        assert_eq!(buf.cursor(), 1);
+    }
+
+    #[test]
+    fn clear_and_reset_history_prevents_undo() {
+        let mut buffer = typed("sent message");
+        buffer.clear_and_reset_history();
+        assert_eq!(buffer.text(), "");
+        assert!(!buffer.undo());
+        assert_eq!(buffer.text(), "");
     }
 }

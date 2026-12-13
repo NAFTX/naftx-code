@@ -4,9 +4,11 @@
 use std::ops::Range;
 
 use gpui::{
-    AnyElement, App, FollowMode, IntoElement as _, List, ListAlignment, ListState,
+    AnyElement, App, Div, FollowMode, IntoElement as _, ListAlignment, ListScrollEvent, ListState,
     ParentElement as _, Styled as _, Window, div, list, px,
 };
+
+use crate::theme;
 
 /// The rows' scroll position and heights. Tell it about every change to the
 /// rows with [`reset`](Self::reset) or [`splice`](Self::splice).
@@ -48,7 +50,26 @@ impl MessageList {
         self.state.set_follow_mode(FollowMode::Tail);
     }
 
-    // Only the tests scroll to a row or ask where the list is scrolled.
+    /// Registers a callback invoked whenever the list's scroll offset changes.
+    pub fn set_scroll_handler(
+        &self,
+        handler: impl FnMut(&ListScrollEvent, &mut Window, &mut App) + 'static,
+    ) {
+        self.state.set_scroll_handler(handler);
+    }
+
+    /// Whether the reader has moved away from the newest row.
+    pub fn is_scrolled_up(&self) -> bool {
+        !self.state.is_following_tail()
+    }
+
+    #[cfg(test)]
+    /// Whether the list content is taller than its viewport.
+    pub fn has_scrollbar(&self) -> bool {
+        self.state.max_offset_for_scrollbar().y > px(0.)
+            && self.state.viewport_bounds().size.height > px(0.)
+    }
+
     #[cfg(test)]
     /// Shows the top of row `index`, which stops following new rows.
     pub fn scroll_to_item(&self, index: usize) {
@@ -56,12 +77,6 @@ impl MessageList {
             item_ix: index,
             offset_in_item: px(0.),
         });
-    }
-
-    #[cfg(test)]
-    /// Whether the reader has moved away from the newest row.
-    pub fn is_scrolled_up(&self) -> bool {
-        !self.state.is_following_tail()
     }
 
     #[cfg(test)]
@@ -73,12 +88,12 @@ impl MessageList {
         self.state.item_count()
     }
 
-    /// The list element, drawing each row with `row`.
+    /// The list element with a vertical scrollbar overlay, drawing each row with `row`.
     pub fn render(
         &self,
         mut row: impl FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static,
-    ) -> List {
-        list(self.state.clone(), move |index, window, cx| {
+    ) -> Div {
+        let items = list(self.state.clone(), move |index, window, cx| {
             div()
                 .px_4()
                 .pb_2()
@@ -86,7 +101,54 @@ impl MessageList {
                 .into_any_element()
         })
         .size_full()
-        .py_3()
+        .py_3();
+
+        let scrollbar = self.scrollbar();
+        div()
+            .relative()
+            .size_full()
+            .child(items)
+            .children(scrollbar)
+    }
+
+    fn scrollbar(&self) -> Option<Div> {
+        let max_scroll = self.state.max_offset_for_scrollbar().y;
+        let viewport = self.state.viewport_bounds().size.height;
+        if max_scroll <= px(0.) || viewport <= px(0.) {
+            return None;
+        }
+        let scroll_y = self
+            .state
+            .scroll_px_offset_for_scrollbar()
+            .y
+            .abs()
+            .clamp(px(0.), max_scroll);
+        let total = viewport + max_scroll;
+        let track_h = (viewport - px(8.)).max(px(1.));
+        let thumb_h = (track_h * (f32::from(viewport) / f32::from(total)))
+            .max(px(28.))
+            .min(track_h);
+        let ratio = (f32::from(scroll_y) / f32::from(max_scroll)).clamp(0., 1.);
+        let thumb_top = px(4.) + (track_h - thumb_h) * ratio;
+
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right(px(2.))
+                .w(px(6.))
+                .child(
+                    div()
+                        .absolute()
+                        .top(thumb_top)
+                        .left_0()
+                        .right_0()
+                        .h(thumb_h)
+                        .rounded_full()
+                        .bg(theme::color(theme::MUTED).opacity(0.45)),
+                ),
+        )
     }
 }
 
@@ -164,5 +226,9 @@ mod tests {
         assert!(at_end);
         assert!(top > 100);
         assert_eq!(host.read_with(cx, |host, _| host.list.item_count()), 209);
+        assert!(
+            host.read_with(cx, |host, _| host.list.has_scrollbar()),
+            "a tall list should expose a scrollbar"
+        );
     }
 }

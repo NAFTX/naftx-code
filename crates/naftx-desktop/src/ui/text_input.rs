@@ -147,7 +147,14 @@ impl TextInputState {
         self.changed(window, cx);
     }
 
+    /// Clears the text and resets undo history after sending a message.
+    pub fn clear_for_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.buffer.clear_and_reset_history();
+        self.changed(window, cx);
+    }
+
     fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.layout = None;
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
@@ -244,6 +251,7 @@ impl TextInputState {
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
+        self.buffer.snap_selection_to_graphemes();
         if self.buffer.selection().is_empty() {
             let cursor = self.buffer.cursor();
             let previous = self.buffer.previous_boundary(cursor);
@@ -256,6 +264,7 @@ impl TextInputState {
     }
 
     fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
+        self.buffer.snap_selection_to_graphemes();
         if self.buffer.selection().is_empty() {
             let cursor = self.buffer.cursor();
             let next = self.buffer.next_boundary(cursor);
@@ -270,7 +279,8 @@ impl TextInputState {
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             let text = text.replace("\r\n", "\n");
-            self.replace_text_in_range(None, &text, window, cx);
+            self.buffer.paste(&text);
+            self.changed(window, cx);
         }
     }
 
@@ -282,6 +292,7 @@ impl TextInputState {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        self.buffer.snap_selection_to_graphemes();
         let selected = self.buffer.selected_text();
         if !selected.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(selected.to_owned()));
@@ -306,6 +317,7 @@ impl TextInputState {
     }
 
     fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
+        self.buffer.snap_selection_to_graphemes();
         self.replace_text_in_range(None, "\n", window, cx);
     }
 
@@ -443,6 +455,7 @@ impl EntityInputHandler for TextInputState {
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let range = self.buffer.range_from_utf16(&range_utf16);
+        self.buffer.text().get(range.clone())?;
         Some(self.layout.as_ref()?.bounds_for_range(range))
     }
 
@@ -454,7 +467,7 @@ impl EntityInputHandler for TextInputState {
     ) -> Option<usize> {
         let layout = self.layout.as_ref()?;
         let offset = layout.offset_for_position(layout.local(point));
-        Some(self.buffer.utf8_to_utf16(offset))
+        self.buffer.checked_utf8_to_utf16(offset)
     }
 }
 

@@ -2,7 +2,7 @@
 //! start/stop controls.
 
 use gpui::{
-    Context, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
+    AnyElement, Context, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, div,
 };
 
@@ -12,12 +12,19 @@ use crate::ui::button::Button;
 use crate::ui::text_input::TextInput;
 use crate::views::agent;
 
-pub fn bar(shell: &Shell, ready: bool, cx: &mut Context<Shell>) -> impl IntoElement + use<> {
+/// `leading` goes before the title (the sidebar toggle); `trailing` after the
+/// agent controls (the panel toggles).
+pub fn bar(
+    shell: &Shell,
+    ready: bool,
+    leading: AnyElement,
+    trailing: Vec<AnyElement>,
+    cx: &mut Context<Shell>,
+) -> impl IntoElement + use<> {
     let thread = shell.state.selected_thread();
     let title = thread
         .map(|t| t.title.clone())
         .unwrap_or_else(|| "No thread selected".to_owned());
-    let has_rows = !shell.state.messages.is_empty() || shell.state.live_turn().is_some();
     let control = agent::control(shell, ready, cx);
 
     let is_renaming = thread.is_some_and(|t| {
@@ -90,16 +97,6 @@ pub fn bar(shell: &Shell, ready: bool, cx: &mut Context<Shell>) -> impl IntoElem
             .into_any_element()
     };
 
-    let jump_btn = has_rows.then(|| {
-        Button::new("jump-to-latest")
-            .label("Latest ↓")
-            .ghost()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.scroller.scroll_to_end();
-                cx.notify();
-            }))
-    });
-
     div()
         .flex()
         .items_center()
@@ -108,7 +105,8 @@ pub fn bar(shell: &Shell, ready: bool, cx: &mut Context<Shell>) -> impl IntoElem
         .py_2()
         .border_b_1()
         .border_color(theme::color(theme::BORDER))
+        .child(leading)
         .child(title_area)
-        .children(jump_btn)
         .children(control)
+        .children(trailing)
 }

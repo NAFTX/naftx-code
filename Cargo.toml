@@ -28,6 +28,7 @@ unsafe_code = "forbid"
 naftx-core = { path = "crates/naftx-core" }
 naftx-extensions = { path = "crates/naftx-extensions" }
 naftx-protocol = { path = "crates/naftx-protocol", default-features = false }
+naftx-terminal-view = { path = "crates/naftx-terminal-view" }
 
 # Load-bearing dependencies: exact pins. Bump deliberately, one at a time.
 # The official GPUI. `gpui_platform` picks the backend for the current OS:

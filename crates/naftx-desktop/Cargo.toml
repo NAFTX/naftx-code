@@ -21,6 +21,7 @@ gpui.workspace = true
 gpui_platform.workspace = true
 naftx-protocol = { workspace = true, features = ["client"] }
 naftx-widgets = { path = "../naftx-widgets" }
+naftx-terminal-view.workspace = true
 unicode-segmentation.workspace = true
 
 [dev-dependencies]

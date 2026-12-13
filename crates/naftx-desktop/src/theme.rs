@@ -9,6 +9,8 @@ pub const ACCENT: u32 = 0xec4899;
 pub const ACCENT_HOVER: u32 = 0xf472b6;
 pub const TEXT: u32 = 0xececf1;
 pub const MUTED: u32 = 0x9a9aa8;
+pub const DIFF_ADD: u32 = 0x4ade80;
+pub const DIFF_DEL: u32 = 0xf87171;
 
 pub fn color(hex: u32) -> Hsla {
     rgb(hex).into()
