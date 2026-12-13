@@ -489,3 +489,157 @@ fn trust_dialog_opens_on_403_with_cancel_focused_by_default(cx: &mut TestAppCont
         assert!(!shell.state.is_project_trusted("/project"));
     });
 }
+
+fn terminal_session(id: &str, thread_id: &str) -> Session {
+    Session {
+        id: id.into(),
+        thread_id: thread_id.into(),
+        program: "sh".into(),
+        worktree_path: "/w".into(),
+        interface: SessionInterface::Terminal,
+    }
+}
+
+#[gpui::test]
+fn terminal_drawer_toggle_keeps_sessions_alive(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx);
+    shell.update_in(cx, |shell, window, cx| {
+        shell.handle_event(
+            ServerEvent::SessionStarted {
+                session: terminal_session("t1", "a"),
+            },
+            window,
+            cx,
+        );
+        shell.handle_event(
+            ServerEvent::SessionStarted {
+                session: terminal_session("t2", "a"),
+            },
+            window,
+            cx,
+        );
+        shell.sync(window, cx);
+    });
+    cx.run_until_parked();
+
+    // Open drawer, feed output, close drawer, feed more output, reopen drawer.
+    cx.simulate_keystrokes("secondary-j");
+    shell.read_with(cx, |shell, _| {
+        assert!(shell.terminal_open);
+        assert_eq!(shell.thread_terminals(Some("a")).len(), 2);
+        assert_eq!(shell.active_terminal_id(Some("a")), Some("t1"));
+    });
+
+    shell.update_in(cx, |shell, window, cx| {
+        shell.handle_event(
+            ServerEvent::SessionOutput {
+                session_id: "t1".into(),
+                data: "hello\r\n".into(),
+            },
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("secondary-j");
+    shell.read_with(cx, |shell, _| {
+        assert!(!shell.terminal_open);
+        assert_eq!(
+            shell.thread_terminals(Some("a")).len(),
+            2,
+            "hiding the drawer must keep terminal sessions alive"
+        );
+    });
+
+    // Output routed while drawer is hidden does not panic or drop the tab.
+    shell.update_in(cx, |shell, window, cx| {
+        shell.handle_event(
+            ServerEvent::SessionOutput {
+                session_id: "t1".into(),
+                data: "while hidden\r\n".into(),
+            },
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("secondary-j");
+    shell.read_with(cx, |shell, _| {
+        assert!(shell.terminal_open);
+        assert_eq!(shell.thread_terminals(Some("a")).len(), 2);
+    });
+
+    // Closing the active tab removes it and activates the remaining tab.
+    shell.update_in(cx, |shell, window, cx| {
+        shell.close_terminal_tab("t1", window, cx);
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |shell, _| {
+        assert_eq!(shell.thread_terminals(Some("a")).len(), 1);
+        assert_eq!(shell.active_terminal_id(Some("a")), Some("t2"));
+    });
+}
+
+#[gpui::test]
+fn keybindings_fire_when_terminal_is_focused_without_swallowing(cx: &mut TestAppContext) {
+    use gpui::Focusable as _;
+    use naftx_terminal_view::TerminalEvent;
+
+    let (shell, cx) = open(cx);
+    shell.update_in(cx, |shell, window, cx| {
+        shell.handle_event(
+            ServerEvent::SessionStarted {
+                session: terminal_session("t1", "a"),
+            },
+            window,
+            cx,
+        );
+        shell.terminal_open = true;
+        shell.sync(window, cx);
+    });
+    cx.run_until_parked();
+
+    let term_view = shell.read_with(cx, |shell, _| shell.terminals["t1"].view.clone());
+    let mut term_events = cx.events(&term_view);
+    cx.update(|window, cx| {
+        term_view.focus_handle(cx).focus(window, cx);
+    });
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("secondary-b");
+    shell.read_with(cx, |shell, _| {
+        assert!(
+            !shell.sidebar_open,
+            "mod+B must toggle sidebar even when terminal is focused"
+        );
+    });
+
+    cx.simulate_keystrokes("secondary-d");
+    shell.read_with(cx, |shell, _| {
+        assert!(
+            shell.diff_open,
+            "mod+D must toggle diff panel even when terminal is focused"
+        );
+    });
+
+    cx.simulate_keystrokes("secondary-j");
+    shell.read_with(cx, |shell, _| {
+        assert!(
+            !shell.terminal_open,
+            "mod+J must toggle terminal drawer even when terminal is focused"
+        );
+    });
+
+    let mut inputs = Vec::new();
+    while let Ok(ev) = term_events.try_recv() {
+        if let TerminalEvent::Input(bytes) = ev {
+            inputs.push(bytes);
+        }
+    }
+    assert!(
+        inputs.is_empty(),
+        "terminal must not receive input bytes for host shortcuts, got {inputs:?}"
+    );
+}

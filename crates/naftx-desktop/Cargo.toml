@@ -20,6 +20,7 @@ async-channel.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 naftx-protocol = { workspace = true, features = ["client"] }
+naftx-terminal-view.workspace = true
 unicode-segmentation.workspace = true
 
 [dev-dependencies]

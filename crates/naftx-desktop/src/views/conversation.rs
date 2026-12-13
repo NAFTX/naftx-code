@@ -120,7 +120,8 @@ pub fn pane(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement + use<> 
         .flex_col()
         .flex_1()
         .min_w_0()
-        .h_full()
+        .min_h_0()
+        .w_full()
         .child(
             div()
                 .flex()
