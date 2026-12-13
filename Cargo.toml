@@ -6,6 +6,7 @@ members = [
     "crates/naftx-protocol",
     "crates/naftx-ffi",
     "crates/naftx-desktop",
+    "crates/naftx-terminal-view",
     "crates/naftx-cli",
 ]
 
@@ -29,6 +30,7 @@ naftx-protocol = { path = "crates/naftx-protocol", default-features = false }
 
 # Load-bearing dependencies: exact pins. Bump deliberately, one at a time.
 gpui-kit = "=0.12.0"
+gpui = "=0.3.0"
 rusqlite = { version = "=0.43.0", features = ["bundled"] }
 portable-pty = "=0.9.0"
 axum = { version = "=0.8.9", features = ["ws"] }
