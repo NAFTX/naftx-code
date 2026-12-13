@@ -1,5 +1,6 @@
 //! Native Codex app-server driver. See rpc for the pinned wire schema.
 mod events;
+mod permissions;
 mod rpc;
 mod settings;
 
@@ -80,6 +81,7 @@ async fn open(
         Some(thread) => thread,
         None => rpc.required("thread/start", params).await?,
     };
+    permissions::check(&thread, "read-only", cwd)?;
     if thread["approvalPolicy"] != "untrusted"
         || thread["approvalsReviewer"] != "user"
         || thread["sandbox"]["type"] != "workspaceWrite"
@@ -125,7 +127,7 @@ pub(super) async fn serve(
     if !opened(Ok(session)) {
         return;
     }
-    if let Err(err) = run(&mut rpc, &thread, &shared, &mut commands, catalog).await {
+    if let Err(err) = run(&mut rpc, &thread, &shared, &mut commands, catalog, cwd).await {
         shared.finish(TurnOutcome::Failed, Some(err.to_string()));
     }
 }
@@ -163,8 +165,12 @@ impl Turn {
         shared: &Shared,
         answers: &UnboundedSender<Value>,
         msg: Message,
+        cwd: &Path,
     ) -> Result<()> {
         let Some(method) = msg.method.as_deref() else {
+            if msg.id.as_u64().is_some_and(|id| self.start == Some(id)) {
+                permissions::verify(shared, &msg.result, cwd)?;
+            }
             self.reply(shared, msg)?;
             if shared.cancelling() {
                 self.interrupt(rpc, thread).await?;
@@ -172,7 +178,10 @@ impl Turn {
             return Ok(());
         };
         let p = &msg.params;
-        let ours = p["threadId"] == thread;
+        let ours = p["threadId"] == thread || p["thread"]["id"] == thread;
+        if ours && (method.starts_with("thread/") || method.starts_with("turn/")) {
+            permissions::verify(shared, p, cwd)?;
+        }
         // A notification can race the turn/start response.
         if ours && method == "turn/started" && self.start.is_some() && self.id.is_none() {
             self.id = p["turn"]["id"].as_str().map(str::to_owned);
@@ -248,6 +257,7 @@ async fn run(
     shared: &Shared,
     commands: &mut UnboundedReceiver<Command>,
     catalog: Catalog,
+    cwd: &Path,
 ) -> Result<()> {
     let (answers, mut replies) = unbounded_channel();
     let mut turn = Turn::default();
@@ -282,7 +292,7 @@ async fn run(
                 }
             },
             Some(answer) = replies.recv() => rpc.send(answer).await?,
-            msg = rpc.read() => turn.receive(rpc, thread, shared, &answers, msg?).await?,
+            msg = rpc.read() => turn.receive(rpc, thread, shared, &answers, msg?, cwd).await?,
         }
     }
 }

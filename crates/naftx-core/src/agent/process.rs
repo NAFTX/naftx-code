@@ -168,7 +168,18 @@ impl AgentProcess for ProcessTree {
             let _ = tokio::time::timeout(EXIT_GRACE, self.child.wait()).await;
             // Fails harmlessly when everything has already exited.
             let _ = self.child.start_kill();
-            let _ = tokio::time::timeout(EXIT_GRACE, self.child.wait()).await;
+            // Keep the session registered until the OS confirms the tree is gone.
+            // The manager owns the caller's stop deadline. Returning here on
+            // timeout would falsely signal that a replacement is safe to start.
+            if !matches!(
+                tokio::time::timeout(EXIT_GRACE, self.child.wait()).await,
+                Ok(Ok(_))
+            ) {
+                eprintln!("naftxd: agent process tree did not confirm shutdown, still waiting");
+                while self.child.wait().await.is_err() {
+                    tokio::time::sleep(EXIT_GRACE).await;
+                }
+            }
             let tail = self.tail.lock().unwrap_or_else(PoisonError::into_inner);
             String::from_utf8_lossy(&tail).into_owned()
         })

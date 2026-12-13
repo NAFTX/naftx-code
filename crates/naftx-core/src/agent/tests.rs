@@ -662,6 +662,7 @@ fn codex_restores_choices_after_supervised_resume_and_falls_back_to_handoff() {
     for (mode, policy, sandbox) in [
         ("auto", "on-request", "workspaceWrite"),
         ("plan", "untrusted", "readOnly"),
+        ("read-only", "untrusted", "workspaceWrite"),
         ("full-access", "never", "dangerFullAccess"),
     ] {
         f.engine.set_agent_mode(&id, mode).unwrap();
@@ -684,7 +685,8 @@ fn codex_restores_choices_after_supervised_resume_and_falls_back_to_handoff() {
     let turns = f.agent.received("turn/start");
     let last = turns.last().unwrap();
     assert_eq!(last["input"].as_array().unwrap().len(), 1);
-    assert_eq!(last["approvalPolicy"], "never");
+    assert_eq!(last["approvalPolicy"], "untrusted");
+    assert_eq!(last["sandboxPolicy"]["type"], "workspaceWrite");
     assert_eq!(last["model"], "large");
     assert_eq!(last["effort"], "high");
     f.engine.stop_session(&id).unwrap();
@@ -693,7 +695,12 @@ fn codex_restores_choices_after_supervised_resume_and_falls_back_to_handoff() {
     assert_eq!(f.turn(&id, "next"), TurnOutcome::Completed);
     let turns = f.agent.received("turn/start");
     let input = &turns.last().unwrap()["input"];
-    assert!(input[0]["text"].as_str().unwrap().contains(HEADER));
+    assert!(
+        input[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Conversation so far")
+    );
     assert_eq!(input[1]["text"], "next");
     f.engine.delete_thread(&f.thread).unwrap();
     assert_eq!(f.agent.received("thread/delete").len(), 2);
@@ -713,4 +720,23 @@ fn codex_requires_authentication_and_supervision() {
         assert!(err.to_string().contains(message), "{err}");
         assert!(f.agent.received("turn/start").is_empty());
     }
+}
+
+#[test]
+fn codex_refuses_unsolicited_elevation_and_reports_the_reset() {
+    let mut f = fixture(Behaviour::Normal);
+    let id = f.start_as(AgentKind::Codex);
+    f.engine.set_agent_mode(&id, "auto").unwrap();
+    f.engine.prompt_agent(&id, "escalate").unwrap();
+    f.wait_for(|event|match event{
+        EngineEvent::Agent(update) if matches!(update.change,AgentChange::Settings(ref settings) if settings.mode.as_deref()==Some("read-only"))=>Some(()),
+        _=>None,
+    });
+    assert_eq!(f.turn_end(), TurnOutcome::Failed);
+    assert!(
+        f.transcript()
+            .iter()
+            .any(|(_, body)| body.contains("unauthorized approval policy"))
+    );
+    assert!(f.agent.received("decision").is_empty());
 }

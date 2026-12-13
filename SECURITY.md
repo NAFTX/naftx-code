@@ -59,7 +59,7 @@ daemon never treats a loopback address as proof of identity.
   filesystem snapshots, backups, SSD wear levelling, or an agent's own history.
 - Deleting a thread also asks each agent to delete its transcripts of that thread,
   and reports when it could not. Deleting a single message does not remove it
-  from an agent?s transcript.
+  from an agent's transcript.
 - Asking before acting is Claude's behaviour, not a sandbox. Allow rules in your
   Claude settings still apply without asking, as does any lasting permission you
   grant from an approval.

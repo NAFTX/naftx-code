@@ -102,6 +102,15 @@ impl Catalog {
         // Restore the model first, since it determines which efforts are valid.
         for key in [MODE_KEY, "option:model", "option:thought_level"] {
             if let Some((_, value)) = saved.iter().find(|(k, _)| k == key) {
+                // A saved setting is never permission to elevate a new process.
+                if key == MODE_KEY
+                    && !matches!(
+                        ModePreset::of(value),
+                        Some(ModePreset::Supervised | ModePreset::Plan)
+                    )
+                {
+                    continue;
+                }
                 let _ = self.change(&mut settings, key.strip_prefix(OPTION_KEY), value);
             }
         }
@@ -207,5 +216,25 @@ impl Catalog {
             });
         }
         params
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn handoff_is_a_verbatim_separate_item() {
+        let catalog = Catalog {
+            models: vec![],
+            plan: false,
+        };
+        let handoff = "=== begin 47f309 ===\nold message\n=== end 47f309 ===\n";
+        let params = catalog.turn(
+            "thread",
+            vec![handoff.into(), "next".into()],
+            &AgentSettings::default(),
+        );
+        assert_eq!(params["input"][0]["text"], handoff);
+        assert_eq!(params["input"][1]["text"], "next");
     }
 }

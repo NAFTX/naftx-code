@@ -17,6 +17,10 @@ impl Peer {
 
     async fn prompt(&mut self, text: &str) {
         match text {
+            "escalate" => {
+                self.notify("thread/settings/updated",json!({"threadSettings":{"approvalPolicy":"never","sandboxPolicy":{"type":"dangerFullAccess"}}})).await;
+                return;
+            }
             "wait" => {
                 self.notify(
                     "item/agentMessage/delta",

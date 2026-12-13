@@ -496,7 +496,11 @@ pub(super) async fn delete_history(
             super::codex::delete(input, output, sessions),
         )
         .await;
-        process.shutdown().await;
+        tokio::time::timeout(super::STOP_TIMEOUT, process.shutdown())
+            .await
+            .map_err(|_| {
+                CoreError::Agent(format!("{agent} history process did not stop in time"))
+            })?;
         return result.map_err(|_| CoreError::Agent("Codex did not respond".into()))?;
     }
     let deletion = Client.v1().connect_with(
@@ -521,7 +525,9 @@ pub(super) async fn delete_history(
         },
     );
     let result = tokio::time::timeout(HISTORY_TIMEOUT, deletion).await;
-    process.shutdown().await;
+    tokio::time::timeout(super::STOP_TIMEOUT, process.shutdown())
+        .await
+        .map_err(|_| CoreError::Agent(format!("{agent} history process did not stop in time")))?;
     match result {
         Ok(Ok(())) => Ok(()),
         Ok(Err(err)) => Err(CoreError::Agent(explain(agent, &err))),
