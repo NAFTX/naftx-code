@@ -1,5 +1,5 @@
 // Build DOM nodes only. Raw HTML, images and other embedded content stay text.
-const inlineToken = /`[^`\n]+`|!?\[[^\[\]\n]+\]\([^\s()]+\)|\*\*[^*\n]+\*\*|__[^_\n]+__|\*[^*\n]+\*|_[^_\n]+_/g;
+const inlineToken = /`[^`\n]+`|!?\[[^\[\]\n]+\]\([^\s()]+\)|\*\*[^*\n]+\*\*|__[^_\n]+__|\*[^*\n]+\*|(?<![\w])_[^_\n]+_(?![\w])/g;
 const listItem = /^\s*(?:(\d+)[.)]|[-+*])\s+(.+)$/;
 const heading = /^(#{1,6})\s+(.+)$/;
 const fence = /^(\x60{3,}|~{3,})[^`~]*$/;

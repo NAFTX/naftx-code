@@ -256,8 +256,11 @@ async function syncMessages(view) {
     view.loaded = true;
   } catch (error) {
     if (current !== view || view.loading !== updates) return;
-    if (error.status === 404) closeThread();
-    else recover(error);
+    if (error.status === 404) {
+      threads.delete(view.id);
+      drafts.delete(view.id);
+      closeThread();
+    } else recover(error);
   } finally {
     if (current === view && view.loading === updates) {
       view.loading = null;
@@ -310,10 +313,9 @@ async function syncCatalog() {
     for (const session of sessions) {
       updateCatalog(threads, refreshedAgents, { type: "session_started", session });
     }
-    for (const event of updates) {
-      updateCatalog(threads, refreshedAgents, event);
-      if (event.type === "thread_deleted") drafts.delete(event.thread_id);
-    }
+    for (const event of updates) updateCatalog(threads, refreshedAgents, event);
+    // Threads deleted while this client was away take their drafts with them.
+    for (const id of drafts.keys()) if (!threads.has(id)) drafts.delete(id);
     // Keep known approvals visible while each surviving session is verified.
     for (const [id, agent] of refreshedAgents) refreshedAgents.set(id, agents.get(id) ?? agent);
     agents = refreshedAgents;
@@ -340,6 +342,8 @@ function applyAgentEvent(agent, event) {
   return true;
 }
 
+const MAX_SYNC_ATTEMPTS = 3;
+
 async function syncAgent(agent, firstEvent) {
   const id = agent.session.id;
   const updates = firstEvent ? [firstEvent] : [];
@@ -348,16 +352,24 @@ async function syncAgent(agent, firstEvent) {
   const stillTracked = () => connected && !catalogUpdates &&
     agents.get(id) === agent && agent.updates === updates;
   try {
-    do {
+    for (let attempt = 1; ; attempt++) {
       const snapshot = await api(`${sessionPath(agent)}/agent`);
       if (!stillTracked()) return;
       agent.state = snapshot;
       agent.outcome = "";
+      // The snapshot may already include the end of a turn whose outcome only
+      // the buffered event carries.
+      const covered = updates.filter((event) => event.seq <= snapshot.seq &&
+        (event.change.kind === "turn_started" || event.change.kind === "turn_ended")).pop();
+      if (covered?.change.kind === "turn_ended" && !snapshot.busy) {
+        agent.outcome = covered.change.detail || outcomeLabels.get(covered.change.outcome) || "";
+      }
       const gap = updates.findIndex((event) => !applyAgentEvent(agent, event));
       if (gap === -1) break;
+      if (attempt >= MAX_SYNC_ATTEMPTS) throw new Error("Could not sync the agent's state");
       // The update may have arrived after the snapshot was taken.
       updates.splice(0, gap);
-    } while (true);
+    }
   } catch (error) {
     if (!stillTracked()) return;
     // A session can exit between the catalog request and its snapshot.
@@ -545,7 +557,7 @@ $("composer").addEventListener("submit", (event) => {
 const scanned = new URLSearchParams(location.hash.slice(1)).get("pair");
 if (scanned) {
   history.replaceState(null, "", location.pathname);
-  $("pair-code").value = scanned;
+  if (!client.paired) $("pair-code").value = scanned;
 }
 show(client.paired ? "threads" : "unpaired");
 client.connect();

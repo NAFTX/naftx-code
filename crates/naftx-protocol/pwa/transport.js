@@ -106,6 +106,17 @@ export function createClient({ onStatus, onEvent }) {
     });
   }
 
+  // A phone that wakes up or regains a network should not wait out the backoff.
+  function reconnectNow() {
+    if (!token || socket) return;
+    if (document.visibilityState !== "visible") return;
+    clearTimeout(retryTimer);
+    retryMs = MIN_RETRY_MS;
+    connect();
+  }
+  addEventListener("online", reconnectNow);
+  document.addEventListener("visibilitychange", reconnectNow);
+
   return {
     request,
     connect,
