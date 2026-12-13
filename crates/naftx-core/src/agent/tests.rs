@@ -29,6 +29,7 @@ fn fixture(behaviour: Behaviour) -> Fixture {
     init_repo(project.path());
     let agent = FakeAgent::new(behaviour);
     let engine = Engine::open_with(home.path(), Arc::new(agent.clone())).unwrap();
+    engine.trust_project(project.path()).unwrap();
     let events = engine.subscribe();
     let thread = engine.create_thread("t", project.path()).unwrap().id;
     Fixture {

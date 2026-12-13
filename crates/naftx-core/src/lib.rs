@@ -12,6 +12,7 @@ pub mod error;
 pub mod fsutil;
 pub mod pty;
 pub mod telemetry;
+pub mod trust;
 pub mod worktree;
 
 pub use error::{CoreError, Result};

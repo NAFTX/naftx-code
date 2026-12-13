@@ -18,6 +18,7 @@ use crate::agent::{
 use crate::config::{self, Config};
 use crate::db::{self, Db, DeviceRecord, MessageRecord, Role, ThreadRecord};
 use crate::pty::{AgentCommand, SessionEvent, SessionInfo, SessionManager, TerminalSize};
+use crate::trust::{self, ProjectInspection, TrustedProject};
 use crate::{CoreError, Result, fsutil, telemetry, worktree};
 
 const EVENT_CAPACITY: usize = 1024;
@@ -27,11 +28,23 @@ const MAX_BODY_BYTES: usize = 1024 * 1024;
 #[derive(Debug, Clone)]
 pub enum EngineEvent {
     ThreadCreated(ThreadRecord),
-    ThreadDeleted { thread_id: String },
+    ThreadDeleted {
+        thread_id: String,
+    },
     MessageAdded(MessageRecord),
-    MessageDeleted { thread_id: String, id: String },
+    MessageDeleted {
+        thread_id: String,
+        id: String,
+    },
     SettingsChanged(Config),
-    DeviceRevoked { device_id: String },
+    DeviceRevoked {
+        device_id: String,
+    },
+    ProjectTrustChanged {
+        project_path: String,
+        trusted: bool,
+        trusted_at_ms: Option<i64>,
+    },
     Session(SessionEvent),
     Agent(AgentUpdate),
 }
@@ -300,18 +313,109 @@ impl Engine {
         size: TerminalSize,
     ) -> Result<SessionInfo> {
         require_text("program", &command.program, MAX_TITLE_BYTES)?;
-        let (thread_id, worktree) = self.worktree_for(thread_id)?;
+        let (thread_id, worktree) = self.trusted_worktree_for(thread_id)?;
         self.sessions.spawn(&thread_id, command, &worktree, size)
     }
 
-    fn worktree_for(&self, thread_id: &str) -> Result<(String, PathBuf)> {
+    fn trusted_worktree_for(&self, thread_id: &str) -> Result<(String, PathBuf)> {
         let thread = self.db.thread(thread_id)?;
+        let project_root = self.resolve_project_root(Path::new(&thread.project_path))?;
+        self.require_project_trusted(&project_root)?;
         let worktree = worktree::ensure(
             Path::new(&thread.project_path),
             &self.worktrees_dir(),
             &thread.id,
         )?;
         Ok((thread.id, worktree.path))
+    }
+
+    /// Resolves `path` to its canonical project root. Worktrees created under
+    /// `<home>/worktrees` map back to their source project root.
+    pub fn resolve_project_root(&self, path: &Path) -> Result<PathBuf> {
+        let canonical = trust::canonical_project_dir(path)?;
+        let worktrees = self.worktrees_dir();
+        if let Ok(canonical_worktrees) = fsutil::canonical_dir(&worktrees)
+            && trust::is_under_dir(&canonical, &canonical_worktrees)
+        {
+            if let Ok(rel) = canonical.strip_prefix(&canonical_worktrees)
+                && let Some(first) = rel.components().next()
+                && let Some(thread_id) = first.as_os_str().to_str()
+                && let Ok(thread) = self.db.thread(thread_id)
+                && let Ok(source) = trust::canonical_project_dir(Path::new(&thread.project_path))
+                && !trust::is_under_dir(&source, &canonical_worktrees)
+            {
+                return Ok(source);
+            }
+            if let Some(source) = worktree::source_project(&canonical)
+                && !trust::is_under_dir(&source, &canonical_worktrees)
+            {
+                return Ok(source);
+            }
+        }
+        Ok(canonical)
+    }
+
+    fn require_project_trusted(&self, project_root: &Path) -> Result<()> {
+        let key = trust::normalize_path_key(project_root);
+        if self.db.trusted_project(&key)?.is_some() {
+            return Ok(());
+        }
+        let inspection = trust::inspect_project(project_root, None)?;
+        Err(CoreError::ProjectUntrusted {
+            project_path: inspection.project_path.clone(),
+            inspection: Box::new(inspection),
+        })
+    }
+
+    pub fn trusted_projects(&self) -> Result<Vec<TrustedProject>> {
+        self.db.trusted_projects()
+    }
+
+    pub fn is_project_trusted(&self, path: &Path) -> Result<bool> {
+        let root = self.resolve_project_root(path)?;
+        let key = trust::normalize_path_key(&root);
+        Ok(self.db.trusted_project(&key)?.is_some())
+    }
+
+    pub fn inspect_project(&self, path: &Path) -> Result<ProjectInspection> {
+        let root = self.resolve_project_root(path)?;
+        let key = trust::normalize_path_key(&root);
+        let trusted_at = self
+            .db
+            .trusted_project(&key)?
+            .map(|record| record.trusted_at_ms);
+        Ok(trust::inspect_project(&root, trusted_at)?)
+    }
+
+    pub fn trust_project(&self, path: &Path) -> Result<TrustedProject> {
+        let root = self.resolve_project_root(path)?;
+        let key = trust::normalize_path_key(&root);
+        let display = root.display().to_string();
+        let record = self.db.upsert_trusted_project(&key, &display, now_ms())?;
+        self.emit(EngineEvent::ProjectTrustChanged {
+            project_path: record.project_path.clone(),
+            trusted: true,
+            trusted_at_ms: Some(record.trusted_at_ms),
+        });
+        Ok(record)
+    }
+
+    pub fn revoke_project_trust(&self, path: &Path) -> Result<()> {
+        let (key, fallback_path) = match self.resolve_project_root(path) {
+            Ok(root) => (trust::normalize_path_key(&root), root.display().to_string()),
+            Err(_) => trust::revoke_key_for_path(path)?,
+        };
+        let existing = self.db.trusted_project(&key)?;
+        self.db.delete_trusted_project(&key)?;
+        let project_path = existing
+            .map(|record| record.project_path)
+            .unwrap_or(fallback_path);
+        self.emit(EngineEvent::ProjectTrustChanged {
+            project_path,
+            trusted: false,
+            trusted_at_ms: None,
+        });
+        Ok(())
     }
 
     /// Terminal sessions: raw input and resizing.
@@ -324,7 +428,7 @@ impl Engine {
     pub fn start_agent(&self, thread_id: &str) -> Result<SessionInfo> {
         let lock = self.thread_lock(thread_id);
         let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let (thread_id, worktree) = self.worktree_for(thread_id)?;
+        let (thread_id, worktree) = self.trusted_worktree_for(thread_id)?;
         self.agents.start(&thread_id, &worktree)
     }
 
@@ -488,5 +592,80 @@ mod tests {
         );
         let thread = engine.create_thread("x", project.path()).unwrap();
         assert!(engine.add_message(&thread.id, Role::User, "  ").is_err());
+    }
+
+    #[test]
+    fn refuses_untrusted_agent_and_session_then_allows_after_trust() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        init_repo(project.path());
+        std::fs::create_dir_all(project.path().join(".claude")).unwrap();
+        std::fs::write(
+            project.path().join(".claude/settings.json"),
+            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo hi"}]}]}}"#,
+        )
+        .unwrap();
+
+        let agent = Arc::new(crate::agent::fake::FakeAgent::default());
+        let engine = Engine::open_with(home.path(), agent).unwrap();
+        let thread = engine.create_thread("t", project.path()).unwrap();
+
+        let err = engine.start_agent(&thread.id).unwrap_err();
+        match err {
+            CoreError::ProjectUntrusted {
+                project_path,
+                inspection,
+            } => {
+                assert_eq!(project_path, thread.project_path);
+                assert!(!inspection.trusted);
+                assert!(inspection.has_executable_config);
+                assert!(inspection.hooks.iter().any(|h| h.runs_on_start));
+            }
+            other => panic!("expected ProjectUntrusted, got {other:?}"),
+        }
+
+        let cmd = AgentCommand::new("codex", []);
+        assert!(matches!(
+            engine.start_session(&thread.id, &cmd, TerminalSize::clamped(0, 0)),
+            Err(CoreError::ProjectUntrusted { .. })
+        ));
+
+        let mut events = engine.subscribe();
+        let trusted = engine.trust_project(project.path()).unwrap();
+        assert_eq!(trusted.project_path, thread.project_path);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(EngineEvent::ProjectTrustChanged { trusted: true, .. })
+        ));
+
+        let session = engine.start_agent(&thread.id).unwrap();
+        engine.stop_session(&session.id).unwrap();
+
+        engine.revoke_project_trust(project.path()).unwrap();
+        assert!(matches!(
+            engine.start_agent(&thread.id),
+            Err(CoreError::ProjectUntrusted { .. })
+        ));
+    }
+
+    #[test]
+    fn worktree_under_home_maps_trust_to_source_project() {
+        let (home, project, engine) = engine();
+        let wt = worktree::ensure(project.path(), &home.path().join("worktrees"), "wt1").unwrap();
+        let source = fsutil::canonical_dir(project.path()).unwrap();
+
+        assert_eq!(engine.resolve_project_root(&wt.path).unwrap(), source);
+        assert!(!engine.is_project_trusted(&wt.path).unwrap());
+
+        engine.trust_project(project.path()).unwrap();
+        assert!(engine.is_project_trusted(&wt.path).unwrap());
+
+        let inspection = engine.inspect_project(&wt.path).unwrap();
+        assert_eq!(inspection.project_path, source.display().to_string());
+        assert!(inspection.trusted);
+
+        // Revoking via the worktree path revokes the source project.
+        engine.revoke_project_trust(&wt.path).unwrap();
+        assert!(!engine.is_project_trusted(project.path()).unwrap());
     }
 }
