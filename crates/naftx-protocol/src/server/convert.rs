@@ -7,9 +7,18 @@ use naftx_core::db::{DeviceRecord, MessageRecord, Role, ThreadRecord};
 use naftx_core::pty::{SessionEvent, SessionInfo, SessionInterface};
 
 use crate::{
-    AgentChange, AgentState, ChoiceKind, Device, Message, PermissionChoice, PermissionRequest,
-    ServerEvent, Session, Settings, Thread, ToolActivity, ToolStatus, TurnOutcome,
+    AgentChange, AgentMode, AgentOption, AgentSettings, AgentState, ChoiceKind, Device, Message,
+    ModePreset, OptionCategory, OptionValue, PermissionChoice, PermissionRequest, PlanEntry,
+    PlanPriority, PlanStatus, Provider, ServerEvent, Session, Settings, Thread, ToolActivity,
+    ToolContent, ToolKind, ToolLocation, ToolStatus, TurnOutcome,
 };
+
+pub(super) fn provider(agent: agent::AgentKind) -> Provider {
+    match agent {
+        agent::AgentKind::Claude => Provider::Claude,
+        agent::AgentKind::Codex => Provider::Codex,
+    }
+}
 
 pub(super) fn thread(record: ThreadRecord) -> Thread {
     Thread {
@@ -18,6 +27,7 @@ pub(super) fn thread(record: ThreadRecord) -> Thread {
         project_path: record.project_path,
         created_at_ms: record.created_at_ms,
         updated_at_ms: record.updated_at_ms,
+        provider: record.agent.map(provider),
     }
 }
 
@@ -32,6 +42,8 @@ pub(super) fn message(record: MessageRecord) -> Message {
         },
         body: record.body,
         created_at_ms: record.created_at_ms,
+        provider: record.agent.map(provider),
+        model: record.model,
     }
 }
 
@@ -56,6 +68,37 @@ pub(super) fn session(info: SessionInfo) -> Session {
     }
 }
 
+fn tool_kind(kind: agent::ToolKind) -> ToolKind {
+    match kind {
+        agent::ToolKind::Read => ToolKind::Read,
+        agent::ToolKind::Edit => ToolKind::Edit,
+        agent::ToolKind::Delete => ToolKind::Delete,
+        agent::ToolKind::Move => ToolKind::Move,
+        agent::ToolKind::Search => ToolKind::Search,
+        agent::ToolKind::Execute => ToolKind::Execute,
+        agent::ToolKind::Think => ToolKind::Think,
+        agent::ToolKind::Fetch => ToolKind::Fetch,
+        agent::ToolKind::SwitchMode => ToolKind::SwitchMode,
+        agent::ToolKind::Other => ToolKind::Other,
+    }
+}
+
+fn tool_content(content: agent::ToolContent) -> ToolContent {
+    match content {
+        agent::ToolContent::Text(text) => ToolContent::Text { text },
+        agent::ToolContent::Diff {
+            path,
+            old_text,
+            new_text,
+        } => ToolContent::Diff {
+            path,
+            old_text,
+            new_text,
+        },
+        agent::ToolContent::Terminal { terminal_id } => ToolContent::Terminal { terminal_id },
+    }
+}
+
 fn tool(tool: agent::ToolActivity) -> ToolActivity {
     ToolActivity {
         id: tool.id,
@@ -66,6 +109,71 @@ fn tool(tool: agent::ToolActivity) -> ToolActivity {
             agent::ToolStatus::Completed => ToolStatus::Completed,
             agent::ToolStatus::Failed => ToolStatus::Failed,
         },
+        kind: tool_kind(tool.kind),
+        locations: tool
+            .locations
+            .into_iter()
+            .map(|location| ToolLocation {
+                path: location.path,
+                line: location.line,
+            })
+            .collect(),
+        input: tool.input,
+        content: tool.content.into_iter().map(tool_content).collect(),
+    }
+}
+
+fn plan_entry(entry: agent::PlanEntry) -> PlanEntry {
+    PlanEntry {
+        content: entry.content,
+        priority: match entry.priority {
+            agent::PlanPriority::High => PlanPriority::High,
+            agent::PlanPriority::Medium => PlanPriority::Medium,
+            agent::PlanPriority::Low => PlanPriority::Low,
+        },
+        status: match entry.status {
+            agent::PlanStatus::Pending => PlanStatus::Pending,
+            agent::PlanStatus::InProgress => PlanStatus::InProgress,
+            agent::PlanStatus::Completed => PlanStatus::Completed,
+        },
+    }
+}
+
+pub(super) fn agent_settings(settings: agent::AgentSettings) -> AgentSettings {
+    let mode = |mode: agent::AgentMode| AgentMode {
+        id: mode.id,
+        name: mode.name,
+        description: mode.description,
+        preset: mode.preset.map(|preset| match preset {
+            agent::ModePreset::Supervised => ModePreset::Supervised,
+            agent::ModePreset::AutoAcceptEdits => ModePreset::AutoAcceptEdits,
+            agent::ModePreset::FullAccess => ModePreset::FullAccess,
+            agent::ModePreset::Plan => ModePreset::Plan,
+        }),
+    };
+    let value = |value: agent::OptionValue| OptionValue {
+        id: value.id,
+        name: value.name,
+        description: value.description,
+        group: value.group,
+    };
+    let option = |option: agent::AgentOption| AgentOption {
+        id: option.id,
+        name: option.name,
+        description: option.description,
+        category: match option.category {
+            agent::OptionCategory::Model => OptionCategory::Model,
+            agent::OptionCategory::ModelConfig => OptionCategory::ModelConfig,
+            agent::OptionCategory::ThoughtLevel => OptionCategory::ThoughtLevel,
+            agent::OptionCategory::Other => OptionCategory::Other,
+        },
+        value: option.value,
+        values: option.values.into_iter().map(value).collect(),
+    };
+    AgentSettings {
+        modes: settings.modes.into_iter().map(mode).collect(),
+        mode: settings.mode,
+        options: settings.options.into_iter().map(option).collect(),
     }
 }
 
@@ -100,10 +208,13 @@ pub(super) fn agent_state(state: agent::AgentState) -> AgentState {
         text: state.text,
         tools: state.tools.into_iter().map(tool).collect(),
         permissions: state.permissions.into_iter().map(permission).collect(),
+        thought: state.thought,
+        plan: state.plan.into_iter().map(plan_entry).collect(),
+        settings: agent_settings(state.settings),
     }
 }
 
-fn agent_update(update: AgentUpdate) -> Option<ServerEvent> {
+fn agent_update(update: AgentUpdate) -> ServerEvent {
     let change = match update.change {
         agent::AgentChange::TurnStarted => AgentChange::TurnStarted,
         agent::AgentChange::Text(text) => AgentChange::Text { text },
@@ -127,16 +238,20 @@ fn agent_update(update: AgentUpdate) -> Option<ServerEvent> {
             },
             detail,
         },
-        agent::AgentChange::Thought(_)
-        | agent::AgentChange::Plan(_)
-        | agent::AgentChange::Settings(_) => return None,
+        agent::AgentChange::Thought(text) => AgentChange::Thought { text },
+        agent::AgentChange::Plan(entries) => AgentChange::Plan {
+            entries: entries.into_iter().map(plan_entry).collect(),
+        },
+        agent::AgentChange::Settings(settings) => AgentChange::Settings {
+            settings: agent_settings(settings),
+        },
     };
-    Some(ServerEvent::Agent {
+    ServerEvent::Agent {
         session_id: update.session_id,
         thread_id: update.thread_id,
         seq: update.seq,
         change,
-    })
+    }
 }
 
 pub(super) fn settings(config: Config) -> Settings {
@@ -169,7 +284,7 @@ pub(super) fn event(event: EngineEvent) -> Option<ServerEvent> {
             settings: settings(config),
         },
         EngineEvent::DeviceRevoked { .. } => return None,
-        EngineEvent::Agent(update) => return agent_update(update),
+        EngineEvent::Agent(update) => agent_update(update),
         EngineEvent::Session(SessionEvent::Started(info)) => ServerEvent::SessionStarted {
             session: session(info),
         },

@@ -26,9 +26,9 @@ A change that breaks any of these is a security bug.
 | Every API call and event stream needs a token. Pairing codes are single use and expire after five minutes. | `naftx-protocol/src/server/` | `auth.rs`, `tests/daemon.rs` |
 | Clients refuse plain HTTP to any non-loopback host. | `naftx-protocol/src/client/url.rs` | same file |
 | MCP secrets live in the OS keychain and are placed only in the child's environment. | `naftx-extensions/src/mcp/` | `pool.rs`, `config.rs` |
-| Claude is started in the mode that asks before acting, or not at all. NAFTX never approves an action by itself. | `naftx-core/src/agent/` | `agent/tests.rs` |
-| NAFTX offers no Claude sign-in and reads no Claude credentials. | `naftx-core/src/agent/process.rs` | none |
-| The bundled Claude adapter is a pinned version with a pinned checksum. | `scripts/fetch-claude-adapter.sh` | none |
+| Claude and Codex are started in the mode that asks before acting, or not at all. NAFTX never approves an action by itself. | `naftx-core/src/agent/` | `agent/tests.rs` |
+| NAFTX offers no Claude or Codex sign-in and reads no agent credentials. | `naftx-core/src/agent/process.rs` | none |
+| The bundled Claude and Codex adapters are pinned versions with pinned checksums. | `scripts/fetch-claude-adapter.sh`, `scripts/fetch-codex-adapter.sh` | none |
 | The desktop app does not link storage, git, PTY or keychain code. | crate dependencies | `naftx-desktop/tests/boundaries.rs` |
 | `unsafe` is confined to FFI scaffolding and one Windows handle-inheritance call. | crate lint settings | compiler |
 

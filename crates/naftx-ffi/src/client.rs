@@ -3,8 +3,8 @@ use std::sync::Arc;
 use naftx_protocol::client::Client;
 
 use crate::records::{
-    AgentSnapshot, ChatMessage, DaemonHealth, FfiError, RunningSession, SupportedAgent,
-    ThreadRemoval, ThreadSummary,
+    AgentControls, AgentSnapshot, ChatMessage, DaemonHealth, FfiError, RunningSession,
+    SupportedAgent, ThreadRemoval, ThreadSummary,
 };
 
 type Result<T> = std::result::Result<T, FfiError>;
@@ -119,6 +119,25 @@ impl NaftxClient {
         Ok(self
             .inner
             .answer_permission(&session_id, &request_id, &choice_id)?)
+    }
+
+    /// Switches an agent session to one of its modes. The thread keeps it.
+    pub fn set_agent_mode(&self, session_id: String, mode_id: String) -> Result<AgentControls> {
+        Ok(self.inner.set_agent_mode(&session_id, &mode_id)?.into())
+    }
+
+    /// Chooses a value for one of the session's options, such as its model.
+    /// The thread keeps it.
+    pub fn set_agent_option(
+        &self,
+        session_id: String,
+        option_id: String,
+        value: String,
+    ) -> Result<AgentControls> {
+        Ok(self
+            .inner
+            .set_agent_option(&session_id, &option_id, &value)?
+            .into())
     }
 
     /// Abandons the agent's turn in progress; the session stays open.

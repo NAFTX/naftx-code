@@ -22,10 +22,10 @@ use super::auth::{self, LocalOnly, Principal};
 use super::error::{Failure, blocking};
 use super::{AppState, convert, lifetime, pwa, ws};
 use crate::{
-    AgentKind, AgentPrompt, AgentState, CreateThread, Device, Health, Message, PROTOCOL_VERSION,
-    PairRequest, PairResponse, PairingCode, PermissionAnswer, PostMessage, RenameThread,
-    SERVICE_NAME, Session, SessionInput, SessionSize, Settings, StartSession, Thread,
-    ThreadDeletion, UpdateTelemetry,
+    AgentKind, AgentPrompt, AgentSettings, AgentState, CreateThread, Device, Health, Message,
+    PROTOCOL_VERSION, PairRequest, PairResponse, PairingCode, PermissionAnswer, PostMessage,
+    RenameThread, SERVICE_NAME, Session, SessionInput, SessionSize, SetMode, SetOption, Settings,
+    StartSession, Thread, ThreadDeletion, UpdateTelemetry,
 };
 
 type Reply<T> = Result<Json<T>, Failure>;
@@ -66,6 +66,9 @@ pub(super) fn router(state: Arc<AppState>) -> Router {
             post(answer_permission),
         )
         .route("/sessions/{session}/cancel", post(cancel_turn))
+        // Modes and options (such as the model) of an agent session.
+        .route("/sessions/{session}/mode", put(set_mode))
+        .route("/sessions/{session}/options", put(set_option))
         .route("/shutdown", post(shutdown))
         .route("/leave", post(leave))
         .route("/events", any(ws::upgrade))
@@ -333,6 +336,32 @@ async fn answer_permission(
 async fn cancel_turn(_: Principal, State(state): App, Path(session_id): Path<String>) -> Empty {
     blocking(&state, move |engine| engine.cancel_turn(&session_id)).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn set_mode(
+    _: Principal,
+    State(state): App,
+    Path(session_id): Path<String>,
+    Json(request): Json<SetMode>,
+) -> Reply<AgentSettings> {
+    let settings = blocking(&state, move |engine| {
+        engine.set_agent_mode(&session_id, &request.mode_id)
+    })
+    .await?;
+    Ok(Json(convert::agent_settings(settings)))
+}
+
+async fn set_option(
+    _: Principal,
+    State(state): App,
+    Path(session_id): Path<String>,
+    Json(request): Json<SetOption>,
+) -> Reply<AgentSettings> {
+    let settings = blocking(&state, move |engine| {
+        engine.set_agent_option(&session_id, &request.option_id, &request.value)
+    })
+    .await?;
+    Ok(Json(convert::agent_settings(settings)))
 }
 
 async fn shutdown(_: LocalOnly, State(state): App) -> StatusCode {

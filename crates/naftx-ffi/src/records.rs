@@ -54,6 +54,8 @@ pub struct ThreadSummary {
     pub project_path: String,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    /// The agent last started for the thread.
+    pub agent: Option<SupportedAgent>,
 }
 
 impl From<wire::Thread> for ThreadSummary {
@@ -64,6 +66,7 @@ impl From<wire::Thread> for ThreadSummary {
             project_path: thread.project_path,
             created_at_ms: thread.created_at_ms,
             updated_at_ms: thread.updated_at_ms,
+            agent: thread.provider.map(Into::into),
         }
     }
 }
@@ -100,6 +103,10 @@ pub struct ChatMessage {
     pub role: MessageRole,
     pub body: String,
     pub created_at_ms: i64,
+    /// The agent that wrote it, for messages from an agent session.
+    pub agent: Option<SupportedAgent>,
+    /// The model behind an agent's reply, where the agent names it.
+    pub model: Option<String>,
 }
 
 impl From<wire::Message> for ChatMessage {
@@ -114,15 +121,26 @@ impl From<wire::Message> for ChatMessage {
             },
             body: message.body,
             created_at_ms: message.created_at_ms,
+            agent: message.provider.map(Into::into),
+            model: message.model,
         }
     }
 }
 
 /// Remote devices can start only the built-in agents.
-#[derive(Debug, Clone, Copy, uniffi::Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum SupportedAgent {
     Claude,
     Codex,
+}
+
+impl From<wire::Provider> for SupportedAgent {
+    fn from(provider: wire::Provider) -> Self {
+        match provider {
+            wire::Provider::Claude => Self::Claude,
+            wire::Provider::Codex => Self::Codex,
+        }
+    }
 }
 
 impl From<SupportedAgent> for wire::AgentKind {
@@ -173,11 +191,88 @@ pub enum ToolCallState {
     Failed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ToolCallKind {
+    Read,
+    Edit,
+    Delete,
+    Move,
+    Search,
+    Execute,
+    Think,
+    Fetch,
+    SwitchMode,
+    Other,
+}
+
+impl From<wire::ToolKind> for ToolCallKind {
+    fn from(kind: wire::ToolKind) -> Self {
+        match kind {
+            wire::ToolKind::Read => Self::Read,
+            wire::ToolKind::Edit => Self::Edit,
+            wire::ToolKind::Delete => Self::Delete,
+            wire::ToolKind::Move => Self::Move,
+            wire::ToolKind::Search => Self::Search,
+            wire::ToolKind::Execute => Self::Execute,
+            wire::ToolKind::Think => Self::Think,
+            wire::ToolKind::Fetch => Self::Fetch,
+            wire::ToolKind::SwitchMode => Self::SwitchMode,
+            wire::ToolKind::Other => Self::Other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FileLocation {
+    pub path: String,
+    pub line: Option<u32>,
+}
+
+/// What a tool call produced or proposes.
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum ToolOutput {
+    Text {
+        text: String,
+    },
+    /// `old_text` is `None` for a new file.
+    Diff {
+        path: String,
+        old_text: Option<String>,
+        new_text: String,
+    },
+    Terminal {
+        terminal_id: String,
+    },
+}
+
+impl From<wire::ToolContent> for ToolOutput {
+    fn from(content: wire::ToolContent) -> Self {
+        match content {
+            wire::ToolContent::Text { text } => Self::Text { text },
+            wire::ToolContent::Diff {
+                path,
+                old_text,
+                new_text,
+            } => Self::Diff {
+                path,
+                old_text,
+                new_text,
+            },
+            wire::ToolContent::Terminal { terminal_id } => Self::Terminal { terminal_id },
+        }
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ToolCallSummary {
     pub id: String,
     pub title: String,
     pub state: ToolCallState,
+    pub kind: ToolCallKind,
+    pub locations: Vec<FileLocation>,
+    /// The command or arguments, summarized.
+    pub input: Option<String>,
+    pub output: Vec<ToolOutput>,
 }
 
 impl From<wire::ToolActivity> for ToolCallSummary {
@@ -191,6 +286,157 @@ impl From<wire::ToolActivity> for ToolCallSummary {
                 wire::ToolStatus::Completed => ToolCallState::Completed,
                 wire::ToolStatus::Failed => ToolCallState::Failed,
             },
+            kind: tool.kind.into(),
+            locations: tool
+                .locations
+                .into_iter()
+                .map(|location| FileLocation {
+                    path: location.path,
+                    line: location.line,
+                })
+                .collect(),
+            input: tool.input,
+            output: tool.content.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PlanStepPriority {
+    High,
+    Medium,
+    Low,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PlanStepState {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct PlanStep {
+    pub content: String,
+    pub priority: PlanStepPriority,
+    pub state: PlanStepState,
+}
+
+impl From<wire::PlanEntry> for PlanStep {
+    fn from(entry: wire::PlanEntry) -> Self {
+        Self {
+            content: entry.content,
+            priority: match entry.priority {
+                wire::PlanPriority::High => PlanStepPriority::High,
+                wire::PlanPriority::Medium => PlanStepPriority::Medium,
+                wire::PlanPriority::Low => PlanStepPriority::Low,
+            },
+            state: match entry.status {
+                wire::PlanStatus::Pending => PlanStepState::Pending,
+                wire::PlanStatus::InProgress => PlanStepState::InProgress,
+                wire::PlanStatus::Completed => PlanStepState::Completed,
+            },
+        }
+    }
+}
+
+/// Supervised, Auto-accept edits and Full access are permission levels; Plan
+/// is a way of working.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ModeKind {
+    Supervised,
+    AutoAcceptEdits,
+    FullAccess,
+    Plan,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AgentModeChoice {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub kind: Option<ModeKind>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum AgentOptionKind {
+    Model,
+    ModelConfig,
+    ThoughtLevel,
+    Other,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AgentOptionValue {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub group: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AgentOptionChoice {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub kind: AgentOptionKind,
+    pub value: String,
+    pub values: Vec<AgentOptionValue>,
+}
+
+/// An agent session's modes and options, and which are in effect.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AgentControls {
+    pub modes: Vec<AgentModeChoice>,
+    pub mode: Option<String>,
+    pub options: Vec<AgentOptionChoice>,
+}
+
+impl From<wire::AgentSettings> for AgentControls {
+    fn from(settings: wire::AgentSettings) -> Self {
+        Self {
+            modes: settings
+                .modes
+                .into_iter()
+                .map(|mode| AgentModeChoice {
+                    id: mode.id,
+                    name: mode.name,
+                    description: mode.description,
+                    kind: mode.preset.map(|preset| match preset {
+                        wire::ModePreset::Supervised => ModeKind::Supervised,
+                        wire::ModePreset::AutoAcceptEdits => ModeKind::AutoAcceptEdits,
+                        wire::ModePreset::FullAccess => ModeKind::FullAccess,
+                        wire::ModePreset::Plan => ModeKind::Plan,
+                    }),
+                })
+                .collect(),
+            mode: settings.mode,
+            options: settings
+                .options
+                .into_iter()
+                .map(|option| AgentOptionChoice {
+                    id: option.id,
+                    name: option.name,
+                    description: option.description,
+                    kind: match option.category {
+                        wire::OptionCategory::Model => AgentOptionKind::Model,
+                        wire::OptionCategory::ModelConfig => AgentOptionKind::ModelConfig,
+                        wire::OptionCategory::ThoughtLevel => AgentOptionKind::ThoughtLevel,
+                        wire::OptionCategory::Other => AgentOptionKind::Other,
+                    },
+                    value: option.value,
+                    values: option
+                        .values
+                        .into_iter()
+                        .map(|value| AgentOptionValue {
+                            id: value.id,
+                            name: value.name,
+                            description: value.description,
+                            group: value.group,
+                        })
+                        .collect(),
+                })
+                .collect(),
         }
     }
 }
@@ -256,6 +502,9 @@ pub struct AgentSnapshot {
     pub text: String,
     pub tool_calls: Vec<ToolCallSummary>,
     pub approvals: Vec<ApprovalRequest>,
+    pub thought: String,
+    pub plan: Vec<PlanStep>,
+    pub controls: AgentControls,
 }
 
 impl From<wire::AgentState> for AgentSnapshot {
@@ -268,6 +517,9 @@ impl From<wire::AgentState> for AgentSnapshot {
             text: state.text,
             tool_calls: state.tools.into_iter().map(Into::into).collect(),
             approvals: state.permissions.into_iter().map(Into::into).collect(),
+            thought: state.thought,
+            plan: state.plan.into_iter().map(Into::into).collect(),
+            controls: state.settings.into(),
         }
     }
 }

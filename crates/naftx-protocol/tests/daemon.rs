@@ -10,8 +10,8 @@ use naftx_protocol::client::{Client, ClientError, connect_local};
 use naftx_protocol::discovery::DaemonFile;
 use naftx_protocol::server::Daemon;
 use naftx_protocol::{
-    AgentChange, AgentKind, ChoiceKind, ClientMessage, Role, ServerEvent, SessionInterface,
-    TurnOutcome,
+    AgentChange, AgentKind, ChoiceKind, ClientMessage, ModePreset, Provider, Role, ServerEvent,
+    SessionInterface, ToolContent, ToolKind, TurnOutcome,
 };
 
 struct TestDaemon {
@@ -338,6 +338,82 @@ fn a_paired_device_drives_an_agent_and_approves_its_actions() {
     assert_eq!(status(device.agent_state(&session.id)), 404);
     let deletion = device.delete_thread(&thread.id).unwrap();
     assert!(!deletion.agent_history_retained);
+}
+
+/// Waits for the end of the agent's turn.
+fn turn_end(events: &mut naftx_protocol::client::EventStream) -> TurnOutcome {
+    loop {
+        if let ServerEvent::Agent {
+            change: AgentChange::TurnEnded { outcome, .. },
+            ..
+        } = events.next_event().unwrap()
+        {
+            return outcome;
+        }
+    }
+}
+
+#[test]
+fn a_thread_moves_between_agents_and_keeps_its_choices() {
+    let daemon = TestDaemon::start();
+    let (device, _) = daemon.pair();
+    let thread = daemon.client.create_thread("", daemon.project()).unwrap();
+    let mut events = daemon.client.subscribe().unwrap();
+
+    let claude = device
+        .start_session(&thread.id, AgentKind::Claude, 0, 0)
+        .unwrap();
+    assert_eq!(claude.program, "claude");
+    let state = device.agent_state(&claude.id).unwrap();
+    let ask = &state.settings.modes[0];
+    assert_eq!(state.settings.mode.as_deref(), Some(ask.id.as_str()));
+    assert_eq!(ask.preset, Some(ModePreset::Supervised));
+    let settings = device.set_agent_mode(&claude.id, "acceptEdits").unwrap();
+    assert_eq!(settings.mode.as_deref(), Some("acceptEdits"));
+    let settings = device
+        .set_agent_option(&claude.id, "model", "large")
+        .unwrap();
+    assert_eq!(settings.options[0].value, "large");
+    assert_eq!(status(device.set_agent_mode(&claude.id, "yolo")), 400);
+
+    device.prompt(&claude.id, "tools").unwrap();
+    assert_eq!(turn_end(&mut events), TurnOutcome::Completed);
+    let state = device.agent_state(&claude.id).unwrap();
+    assert_eq!(state.thought, "Let me think.");
+    assert_eq!(state.plan.len(), 2);
+    assert_eq!(state.tools[0].kind, ToolKind::Edit);
+    assert!(matches!(
+        state.tools[0].content[0],
+        ToolContent::Diff { .. }
+    ));
+    let reply = device.messages(&thread.id).unwrap().pop().unwrap();
+    assert_eq!(reply.provider, Some(Provider::Claude));
+    assert_eq!(reply.model.as_deref(), Some("large"));
+
+    // Moving to Codex stops Claude and hands the conversation over.
+    let codex = device
+        .start_session(&thread.id, AgentKind::Codex, 0, 0)
+        .unwrap();
+    assert_eq!(device.sessions().unwrap(), std::slice::from_ref(&codex));
+    let moved = device.threads().unwrap().pop().unwrap();
+    assert_eq!(moved.provider, Some(Provider::Codex));
+    device.prompt(&codex.id, "hi").unwrap();
+    assert_eq!(turn_end(&mut events), TurnOutcome::Completed);
+    let messages = device.messages(&thread.id).unwrap();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.role == Role::System && m.body.contains("with Claude was passed to Codex"))
+    );
+    assert_eq!(messages.last().unwrap().provider, Some(Provider::Codex));
+
+    // Back on Claude, the thread's choices are restored.
+    let claude = device
+        .start_session(&thread.id, AgentKind::Claude, 0, 0)
+        .unwrap();
+    let settings = device.agent_state(&claude.id).unwrap().settings;
+    assert_eq!(settings.mode.as_deref(), Some("acceptEdits"));
+    assert_eq!(settings.options[0].value, "large");
 }
 
 #[test]

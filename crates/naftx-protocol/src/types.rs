@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const DEFAULT_PORT: u16 = 4747;
 pub const SERVICE_NAME: &str = "naftxd";
 
@@ -34,6 +34,9 @@ pub struct Thread {
     pub project_path: String,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    /// The agent last started for the thread.
+    #[serde(default)]
+    pub provider: Option<Provider>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +71,12 @@ pub struct Message {
     pub role: Role,
     pub body: String,
     pub created_at_ms: i64,
+    /// The agent that wrote it, for messages from an agent session.
+    #[serde(default)]
+    pub provider: Option<Provider>,
+    /// The model behind an agent's reply, where the agent names it.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 /// A message written by the person using a client.
@@ -79,9 +88,11 @@ pub struct PostMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AgentKind {
-    /// Driven over ACP; starts a [`SessionInterface::Agent`] session.
+    /// Driven over ACP; starts a [`SessionInterface::Agent`] session. A
+    /// thread runs one agent at a time: starting another hands the thread
+    /// over to it.
     Claude,
-    /// Runs in a terminal.
+    /// Driven over ACP, like Claude.
     Codex,
     /// An arbitrary program. Accepted only from clients on the daemon's machine.
     Custom { program: String, args: Vec<String> },
@@ -247,9 +258,11 @@ pub enum ServerEvent {
 }
 
 mod agent;
+mod controls;
 mod thread;
 
 pub use agent::*;
+pub use controls::*;
 pub use thread::*;
 
 #[cfg(test)]

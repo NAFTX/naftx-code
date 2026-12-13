@@ -15,6 +15,7 @@ fn thread(id: &str) -> Thread {
         project_path: "/project".into(),
         created_at_ms: 0,
         updated_at_ms: 0,
+        provider: None,
     }
 }
 
@@ -25,6 +26,8 @@ fn message(index: usize) -> Message {
         role: Role::User,
         body: format!("message {index}"),
         created_at_ms: 0,
+        provider: None,
+        model: None,
     }
 }
 

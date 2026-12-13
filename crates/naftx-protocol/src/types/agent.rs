@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::AgentSettings;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolStatus {
@@ -14,11 +16,88 @@ pub enum ToolStatus {
     Failed,
 }
 
+/// What sort of thing a tool call does, as the agent reports it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolKind {
+    Read,
+    Edit,
+    Delete,
+    Move,
+    Search,
+    Execute,
+    Think,
+    Fetch,
+    SwitchMode,
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+/// A file a tool call reads or changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolLocation {
+    pub path: String,
+    pub line: Option<u32>,
+}
+
+/// What a tool call produced or proposes. Long text is shortened.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToolContent {
+    Text {
+        text: String,
+    },
+    /// A file change. `old_text` is `None` for a new file.
+    Diff {
+        path: String,
+        old_text: Option<String>,
+        new_text: String,
+    },
+    /// Output of a terminal the agent runs itself.
+    Terminal {
+        terminal_id: String,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolActivity {
     pub id: String,
     pub title: String,
     pub status: ToolStatus,
+    #[serde(default)]
+    pub kind: ToolKind,
+    #[serde(default)]
+    pub locations: Vec<ToolLocation>,
+    /// The command or arguments, summarized.
+    #[serde(default)]
+    pub input: Option<String>,
+    #[serde(default)]
+    pub content: Vec<ToolContent>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanPriority {
+    High,
+    Medium,
+    Low,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+/// One step of the agent's plan for the turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanEntry {
+    pub content: String,
+    pub priority: PlanPriority,
+    pub status: PlanStatus,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +155,14 @@ pub struct AgentState {
     /// Tool calls of the current turn, oldest first.
     pub tools: Vec<ToolActivity>,
     pub permissions: Vec<PermissionRequest>,
+    /// The agent's reasoning during the turn, where it shares it.
+    #[serde(default)]
+    pub thought: String,
+    /// The agent's plan for the turn.
+    #[serde(default)]
+    pub plan: Vec<PlanEntry>,
+    #[serde(default)]
+    pub settings: AgentSettings,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +178,18 @@ pub enum AgentChange {
     /// A tool call appeared or changed.
     Tool {
         tool: ToolActivity,
+    },
+    /// Reasoning to append to [`AgentState::thought`].
+    Thought {
+        text: String,
+    },
+    /// The plan, replacing the previous one.
+    Plan {
+        entries: Vec<PlanEntry>,
+    },
+    /// The session's modes or options changed.
+    Settings {
+        settings: AgentSettings,
     },
     PermissionRequested {
         request: PermissionRequest,
@@ -120,7 +219,12 @@ impl AgentState {
                 self.busy = true;
                 self.text.clear();
                 self.tools.clear();
+                self.thought.clear();
+                self.plan.clear();
             }
+            AgentChange::Thought { text } => self.thought.push_str(&text),
+            AgentChange::Plan { entries } => self.plan = entries,
+            AgentChange::Settings { settings } => self.settings = settings,
             AgentChange::Text { text } => self.text.push_str(&text),
             AgentChange::TextCommitted => self.text.clear(),
             AgentChange::Tool { tool } => match self.tools.iter_mut().find(|t| t.id == tool.id) {
@@ -167,5 +271,59 @@ mod tests {
             serde_json::to_string(&change).unwrap(),
             r#"{"kind":"permission_resolved","request_id":"r"}"#
         );
+
+        let tool = ToolActivity {
+            id: "t".into(),
+            title: "Edit a.rs".into(),
+            status: ToolStatus::Running,
+            kind: ToolKind::Edit,
+            locations: vec![ToolLocation {
+                path: "a.rs".into(),
+                line: Some(3),
+            }],
+            input: None,
+            content: vec![ToolContent::Diff {
+                path: "a.rs".into(),
+                old_text: None,
+                new_text: "x".into(),
+            }],
+        };
+        assert_eq!(
+            serde_json::to_value(AgentChange::Tool { tool }).unwrap(),
+            serde_json::json!({
+                "kind": "tool",
+                "tool": {
+                    "id": "t", "title": "Edit a.rs", "status": "running", "kind": "edit",
+                    "locations": [{"path": "a.rs", "line": 3}],
+                    "input": null,
+                    "content": [{"type": "diff", "path": "a.rs", "old_text": null,
+                                 "new_text": "x"}],
+                },
+            })
+        );
+        let plan = AgentChange::Plan {
+            entries: vec![PlanEntry {
+                content: "Read".into(),
+                priority: PlanPriority::High,
+                status: PlanStatus::InProgress,
+            }],
+        };
+        assert_eq!(
+            serde_json::to_string(&plan).unwrap(),
+            r#"{"kind":"plan","entries":[{"content":"Read","priority":"high","status":"in_progress"}]}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&AgentChange::Thought { text: "hm".into() }).unwrap(),
+            r#"{"kind":"thought","text":"hm"}"#
+        );
+    }
+
+    #[test]
+    fn older_tool_shapes_still_parse() {
+        let tool: ToolActivity =
+            serde_json::from_str(r#"{"id":"t","title":"x","status":"pending","kind":"new_kind"}"#)
+                .unwrap();
+        assert_eq!(tool.kind, ToolKind::Other);
+        assert!(tool.content.is_empty());
     }
 }

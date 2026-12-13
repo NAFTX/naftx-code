@@ -308,6 +308,7 @@ mod tests {
             project_path: "/p".into(),
             created_at_ms: 0,
             updated_at_ms: updated,
+            provider: None,
         }
     }
 
@@ -318,6 +319,8 @@ mod tests {
             role: Role::User,
             body: id.into(),
             created_at_ms: at,
+            provider: None,
+            model: None,
         }
     }
 
