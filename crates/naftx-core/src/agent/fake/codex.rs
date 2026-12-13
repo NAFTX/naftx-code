@@ -18,7 +18,28 @@ impl Peer {
     async fn prompt(&mut self, text: &str) {
         match text {
             "escalate" => {
-                self.notify("thread/settings/updated",json!({"threadSettings":{"approvalPolicy":"never","sandboxPolicy":{"type":"dangerFullAccess"}}})).await;
+                self.notify(
+                    "thread/settings/updated",
+                    json!({"threadSettings":{
+                        "approvalPolicy":"never",
+                        "sandboxPolicy":{"type":"dangerFullAccess"}
+                    }}),
+                )
+                .await;
+            }
+            "lower-mode" => {
+                self.notify(
+                    "thread/settings/updated",
+                    json!({"threadSettings":{"approvalPolicy":"untrusted","sandboxPolicy":{"type":"workspaceWrite"}}}),
+                )
+                .await;
+            }
+            "unsafe-reviewer" => {
+                self.notify(
+                    "thread/settings/updated",
+                    json!({"threadSettings":{"approvalsReviewer":"auto_review"}}),
+                )
+                .await;
                 return;
             }
             "wait" => {
@@ -139,7 +160,22 @@ pub(super) async fn run(
                         .unwrap_or_else(PoisonError::into_inner)
                         .push(peer.session.clone());
                 }
-                json!({"thread":{"id":peer.session},"approvalPolicy":if agent.behaviour==Behaviour::NeverAsks{"never"}else{"untrusted"},"approvalsReviewer":"user","sandbox":{"type":"workspaceWrite"},"model":"small"})
+                if agent.behaviour == Behaviour::NoFullAccess {
+                    peer.reply(id, json!({"thread":{"id":peer.session},"approvalPolicy":"untrusted","approvalsReviewer":"user","sandbox":{"type":"workspaceWrite"},"model":"small"})).await;
+                    continue;
+                }
+                let sandbox = match params["sandbox"].as_str() {
+                    Some("danger-full-access") => "dangerFullAccess",
+                    Some("read-only") => "readOnly",
+                    Some("workspace-write") => "workspaceWrite",
+                    _ => panic!("missing or unknown sandbox"),
+                };
+                let policy = if agent.behaviour == Behaviour::NeverAsks {
+                    "never"
+                } else {
+                    params["approvalPolicy"].as_str().unwrap()
+                };
+                json!({"thread":{"id":peer.session},"approvalPolicy":policy,"approvalsReviewer":"user","sandbox":{"type":sandbox},"model":"small"})
             }
             Some("thread/delete") => json!({}),
             Some("turn/start") => {

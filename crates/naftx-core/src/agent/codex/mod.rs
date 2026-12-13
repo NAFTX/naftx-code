@@ -59,9 +59,11 @@ async fn open(
         .as_array()
         .is_some_and(|modes| modes.iter().any(|m| m["mode"] == "plan"));
     let catalog = Catalog { models, plan };
+    let mode = catalog.requested_mode(&resume.settings);
+    let (policy, sandbox, _) = settings::permissions(mode);
     let params = json!({
-        "cwd": cwd, "approvalPolicy": "untrusted",
-        "approvalsReviewer": "user", "sandbox": "workspace-write"
+        "cwd": cwd, "approvalPolicy": policy,
+        "approvalsReviewer": "user", "sandbox": sandbox
     });
     let mut continued = None;
     if let Some(id) = resume.session {
@@ -81,18 +83,28 @@ async fn open(
         Some(thread) => thread,
         None => rpc.required("thread/start", params).await?,
     };
-    permissions::check(&thread, "read-only", cwd)?;
-    if thread["approvalPolicy"] != "untrusted"
-        || thread["approvalsReviewer"] != "user"
-        || thread["sandbox"]["type"] != "workspaceWrite"
+    // A restricted server may only offer Supervised. Keep the thread choice
+    // intact, but use the confirmed permissions for this session.
+    let mode = if thread["approvalPolicy"] == "untrusted"
+        && thread["sandbox"]["type"] == "workspaceWrite"
     {
-        return Err(incompatible("Codex did not confirm supervised permissions"));
+        "read-only"
+    } else {
+        mode
+    };
+    permissions::check(&thread, mode, cwd)?;
+    let (policy, _, kind) = settings::permissions(mode);
+    if thread["approvalPolicy"] != policy
+        || thread["approvalsReviewer"] != "user"
+        || thread["sandbox"]["type"] != kind
+    {
+        return Err(incompatible("Codex did not confirm requested permissions"));
     }
     let id = thread["thread"]["id"]
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| incompatible("thread.id"))?;
-    shared.codex_connected(catalog.initial(&thread, &resume.settings)?);
+    shared.codex_connected(catalog.initial(&thread, mode, &resume.settings)?);
     Ok((
         Opened {
             agent_session_id: id.into(),
