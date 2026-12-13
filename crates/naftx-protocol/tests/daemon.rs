@@ -348,13 +348,17 @@ fn serves_the_pwa_with_a_strict_policy() {
         let body = response.body_mut().read_to_string().unwrap();
         assert!(body.contains("<title>NAFTX Code</title>"));
     }
-    let script = agent.get(format!("{base}/app.js")).call().unwrap();
-    assert!(
-        script.headers()["content-type"]
-            .to_str()
-            .unwrap()
-            .contains("javascript")
-    );
+    for path in ["app.js", "agent-state.js", "markdown.js", "transport.js"] {
+        let script = agent.get(format!("{base}/{path}")).call().unwrap();
+        assert_eq!(script.status(), 200);
+        assert!(
+            script.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .contains("javascript"),
+            "{path} must be served as JavaScript"
+        );
+    }
     let missing = agent.get(format!("{base}/api/nope")).call().unwrap();
     assert_eq!(missing.status(), 404);
 }
