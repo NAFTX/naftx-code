@@ -1,12 +1,15 @@
-//! The three panes and the privacy modal.
+//! The panes (sidebar, conversation, diff, terminal drawer) and modals.
 
 mod agent;
+pub mod chat;
 pub mod conversation;
-pub mod inspector;
+pub mod diff;
 pub mod privacy;
 pub mod sidebar;
+pub mod terminal_drawer;
+pub mod trust;
 
-use gpui_kit::{Div, ParentElement as _, SharedString, Styled as _, div};
+use gpui::{Div, ParentElement as _, SharedString, Styled as _, div};
 
 use crate::theme;
 

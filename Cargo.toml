@@ -6,7 +6,9 @@ members = [
     "crates/naftx-protocol",
     "crates/naftx-ffi",
     "crates/naftx-desktop",
+    "crates/naftx-terminal-view",
     "crates/naftx-cli",
+    "crates/naftx-widgets",
 ]
 
 [workspace.package]
@@ -26,9 +28,13 @@ unsafe_code = "forbid"
 naftx-core = { path = "crates/naftx-core" }
 naftx-extensions = { path = "crates/naftx-extensions" }
 naftx-protocol = { path = "crates/naftx-protocol", default-features = false }
+naftx-terminal-view = { path = "crates/naftx-terminal-view" }
 
 # Load-bearing dependencies: exact pins. Bump deliberately, one at a time.
-gpui-kit = "=0.12.0"
+# The official GPUI. `gpui_platform` picks the backend for the current OS:
+# Direct3D 11 on Windows, Metal on macOS, wgpu with Wayland and X11 on Linux.
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
 rusqlite = { version = "=0.43.0", features = ["bundled"] }
 portable-pty = "=0.9.0"
 axum = { version = "=0.8.9", features = ["ws"] }
@@ -62,6 +68,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 toml = "1"
+unicode-segmentation = "1"
 tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 ureq = { version = "3", features = ["json"] }
 uuid = { version = "1", features = ["v4"] }

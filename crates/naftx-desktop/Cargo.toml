@@ -17,9 +17,13 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 async-channel.workspace = true
-gpui-kit.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
 naftx-protocol = { workspace = true, features = ["client"] }
+naftx-widgets = { path = "../naftx-widgets" }
+naftx-terminal-view.workspace = true
+unicode-segmentation.workspace = true
 
 [dev-dependencies]
 # Headless windows for the view tests.
-gpui-kit = { workspace = true, features = ["test-support"] }
+gpui = { workspace = true, features = ["test-support"] }

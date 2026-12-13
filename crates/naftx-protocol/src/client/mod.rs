@@ -1,8 +1,10 @@
 //! Blocking client for `naftxd`. Call it from a background thread.
 
 mod detach;
+mod git;
 mod local;
 mod stream;
+mod trust;
 mod url;
 
 use std::time::Duration;
@@ -13,9 +15,11 @@ use ureq::Body;
 use ureq::http::Response;
 
 use crate::{
-    AgentKind, AgentPrompt, AgentState, ApiError, CreateThread, Device, Health, Message,
-    PairRequest, PairResponse, PairingCode, PermissionAnswer, PostMessage, Session, SessionInput,
-    SessionSize, Settings, StartSession, Thread, ThreadDeletion, UpdateTelemetry,
+    AgentKind, AgentPrompt, AgentSettings, AgentState, ApiError, CreateThread, Device, Health,
+    Message, PairRequest, PairResponse, PairingCode, PermissionAnswer, PermissionMode, PostMessage,
+    ProjectPermissionMode, ProjectUntrustedError, RenameThread, Session, SessionInput, SessionSize,
+    SetMode, SetOption, Settings, StartSession, Thread, ThreadDeletion,
+    UpdateDefaultPermissionMode, UpdateProjectPermissionMode, UpdateTelemetry, UpdateThreadMode,
 };
 
 pub use detach::spawn_detached;
@@ -47,11 +51,24 @@ pub enum ClientError {
         status: u16,
         code: String,
         message: String,
+        /// Populated when `code == "project_untrusted"`.
+        untrusted: Option<Box<ProjectUntrustedError>>,
     },
     #[error("unexpected response from the daemon: {0}")]
     Protocol(String),
     #[error("naftxd is unavailable: {0}")]
     Unavailable(String),
+}
+
+impl ClientError {
+    /// Returns the untrusted-project payload when an API call failed with
+    /// `project_untrusted`.
+    pub fn project_untrusted(&self) -> Option<&ProjectUntrustedError> {
+        match self {
+            Self::Api { untrusted, .. } => untrusted.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 fn transport(err: impl std::fmt::Display) -> ClientError {
@@ -98,14 +115,20 @@ fn check(mut response: Response<Body>) -> Result<Response<Body>> {
         return Ok(response);
     }
     let text = response.body_mut().read_to_string().unwrap_or_default();
-    let error = serde_json::from_str::<ApiError>(&text).unwrap_or_else(|_| ApiError {
-        code: "http".into(),
-        message: format!("HTTP {status}: {text}"),
-    });
+    let error = serde_json::from_str::<ApiError>(&text)
+        .unwrap_or_else(|_| ApiError::new("http", format!("HTTP {status}: {text}")));
+    let untrusted = match (error.project_path, error.inspection) {
+        (Some(project_path), Some(inspection)) => Some(Box::new(ProjectUntrustedError {
+            project_path,
+            inspection: *inspection,
+        })),
+        _ => None,
+    };
     Err(ClientError::Api {
         status: status.as_u16(),
         code: error.code,
         message: error.message,
+        untrusted,
     })
 }
 
@@ -198,6 +221,44 @@ impl Client {
         json(response.map_err(transport)?)
     }
 
+    /// Sets the permission mode new threads start in. Local clients only.
+    pub fn set_default_permission_mode(&self, mode: PermissionMode) -> Result<Settings> {
+        let body = UpdateDefaultPermissionMode {
+            permission_mode: mode,
+        };
+        self.put("/api/settings/permission-mode", &body)
+    }
+
+    /// What new threads of the project at `path` start in.
+    pub fn project_permission_mode(&self, path: &str) -> Result<ProjectPermissionMode> {
+        let request = self.agent.get(self.url("/api/projects/mode"));
+        let response = request
+            .query("path", path)
+            .header("authorization", self.bearer())
+            .call();
+        json(response.map_err(transport)?)
+    }
+
+    /// Sets, or with `None` removes, a project's default. Local clients only.
+    pub fn set_project_permission_mode(
+        &self,
+        path: &str,
+        mode: Option<PermissionMode>,
+    ) -> Result<ProjectPermissionMode> {
+        let body = UpdateProjectPermissionMode {
+            path: path.to_owned(),
+            permission_mode: mode,
+        };
+        self.put("/api/projects/mode", &body)
+    }
+
+    /// Changes a thread's permission mode, whether it is planning, or both. A
+    /// running agent follows.
+    pub fn set_thread_mode(&self, thread_id: &str, update: UpdateThreadMode) -> Result<Thread> {
+        let path = format!("/api/threads/{}/mode", segment(thread_id)?);
+        self.put(&path, &update)
+    }
+
     pub fn threads(&self) -> Result<Vec<Thread>> {
         self.get("/api/threads")
     }
@@ -220,6 +281,19 @@ impl Client {
             .build()
             .header("authorization", self.bearer())
             .call();
+        json(response.map_err(transport)?)
+    }
+
+    /// Gives a thread a title of the person's choosing.
+    pub fn rename_thread(&self, thread_id: &str, title: &str) -> Result<Thread> {
+        let path = format!("/api/threads/{}", segment(thread_id)?);
+        let body = RenameThread {
+            title: title.to_owned(),
+        };
+        let request = self.agent.patch(self.url(&path));
+        let response = request
+            .header("authorization", self.bearer())
+            .send_json(&body);
         json(response.map_err(transport)?)
     }
 
@@ -319,6 +393,44 @@ impl Client {
     pub fn cancel_turn(&self, session_id: &str) -> Result<()> {
         let path = format!("/api/sessions/{}/cancel", segment(session_id)?);
         self.post(&path, &()).map(drop)
+    }
+
+    fn put<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T> {
+        let request = self.agent.put(self.url(path));
+        let response = request
+            .config()
+            .timeout_global(Some(AGENT_TIMEOUT))
+            .build()
+            .header("authorization", self.bearer())
+            .send_json(body);
+        json(response.map_err(transport)?)
+    }
+
+    /// Switches an agent session to one of the modes in its
+    /// [`AgentSettings`]. A permission mode or planning becomes the thread's
+    /// choice.
+    pub fn set_agent_mode(&self, session_id: &str, mode_id: &str) -> Result<AgentSettings> {
+        let path = format!("/api/sessions/{}/mode", segment(session_id)?);
+        let body = SetMode {
+            mode_id: mode_id.to_owned(),
+        };
+        self.put(&path, &body)
+    }
+
+    /// Chooses a value for one of the session's options, such as its model.
+    /// The thread keeps the choice.
+    pub fn set_agent_option(
+        &self,
+        session_id: &str,
+        option_id: &str,
+        value: &str,
+    ) -> Result<AgentSettings> {
+        let path = format!("/api/sessions/{}/options", segment(session_id)?);
+        let body = SetOption {
+            option_id: option_id.to_owned(),
+            value: value.to_owned(),
+        };
+        self.put(&path, &body)
     }
 
     pub fn start_pairing(&self) -> Result<PairingCode> {

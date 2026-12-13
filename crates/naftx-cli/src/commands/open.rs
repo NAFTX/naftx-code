@@ -1,6 +1,7 @@
 //! `naftx <path>`: open a project in the desktop app.
 
 use std::env::consts::EXE_SUFFIX;
+use std::io::IsTerminal as _;
 use std::path::Path;
 use std::process::Command;
 
@@ -11,6 +12,23 @@ use naftx_protocol::client::{ensure_daemon, spawn_detached};
 pub fn run(home: &Path, path: &Path) -> Result<()> {
     let project = fsutil::canonical_dir(path)?.display().to_string();
     let client = ensure_daemon(home)?;
+    let inspection = client.inspect_project(&project)?;
+    if !inspection.trusted {
+        super::trust::print_inspection(&inspection);
+        if !std::io::stdin().is_terminal() {
+            anyhow::bail!(
+                "project is untrusted: {}; run `naftx trust {}` first",
+                inspection.project_path,
+                inspection.project_path
+            );
+        }
+        if !super::trust::prompt_confirm()? {
+            println!("Not trusted; cancelled.");
+            return Ok(());
+        }
+        let trusted = client.trust_project(&inspection.project_path)?;
+        println!("Trusted {}", trusted.project_path);
+    }
     // Threads arrive most recently active first.
     let existing = client
         .threads()?

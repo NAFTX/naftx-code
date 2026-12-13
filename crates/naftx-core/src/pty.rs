@@ -69,7 +69,7 @@ impl TerminalSize {
 pub enum SessionInterface {
     /// A program in a pseudo terminal: raw output and typed input.
     Terminal,
-    /// An agent spoken to over ACP: prompts, replies and approvals.
+    /// An agent driven over stdio: prompts, replies and approvals.
     Agent,
 }
 

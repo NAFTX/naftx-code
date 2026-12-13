@@ -45,7 +45,10 @@ pub fn ensure(project: &Path, worktrees_dir: &Path, id: &str) -> Result<Worktree
         Ok(existing) => existing,
         Err(_) => {
             let head = repo.head()?.peel_to_commit()?;
-            repo.branch(&worktree.branch, &head, false)?
+            let branch = repo.branch(&worktree.branch, &head, false)?;
+            // Diffs against the base and pull requests need to know it later.
+            crate::git::ops::record_base(&repo, &worktree.branch)?;
+            branch
         }
     };
     let mut options = WorktreeAddOptions::new();
@@ -76,6 +79,62 @@ pub fn remove_if_clean(project: &Path, worktrees_dir: &Path, id: &str) -> Result
     options.valid(true).working_tree(true);
     registered.prune(Some(&mut options))?;
     Ok(())
+}
+
+/// Removes the thread's worktree even if it is dirty, then deletes its branch.
+pub(crate) fn remove_thread(
+    repo: Option<&Repository>,
+    worktrees_dir: &Path,
+    id: &str,
+) -> Result<()> {
+    let worktree = describe(worktrees_dir, id)?;
+    match std::fs::canonicalize(&worktree.path) {
+        Ok(path) => {
+            let root =
+                std::fs::canonicalize(worktrees_dir).map_err(CoreError::io(worktrees_dir))?;
+            if path != root.join(id) {
+                return Err(CoreError::Invalid(format!(
+                    "worktree path {} resolves outside its assigned directory",
+                    worktree.path.display()
+                )));
+            }
+            std::fs::remove_dir_all(&path).map_err(CoreError::io(&path))?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(CoreError::io(worktree.path)(err)),
+    }
+
+    let Some(repo) = repo else {
+        return Ok(());
+    };
+    match repo.find_worktree(&worktree.name) {
+        Ok(registered) => {
+            let mut options = WorktreePruneOptions::new();
+            options.valid(true).locked(true);
+            registered.prune(Some(&mut options))?;
+        }
+        Err(err) if err.code() == git2::ErrorCode::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+
+    match repo.find_branch(&worktree.branch, BranchType::Local) {
+        Ok(mut branch) => branch.delete()?,
+        Err(err) if err.code() == git2::ErrorCode::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    Ok(())
+}
+
+/// If `path` is inside a linked git worktree, returns the canonical root of
+/// the source repository's working tree.
+pub fn source_project(path: &Path) -> Option<PathBuf> {
+    let repo = Repository::discover(path).ok()?;
+    if !repo.is_worktree() {
+        return None;
+    }
+    let common = Repository::open(repo.commondir()).ok()?;
+    let workdir = common.workdir()?;
+    fsutil::canonical_dir(workdir).ok()
 }
 
 #[cfg(test)]
@@ -136,5 +195,18 @@ pub(crate) mod tests {
     fn rejects_ids_that_could_escape_the_worktree_directory() {
         let dir = tempfile::tempdir().unwrap();
         assert!(ensure(dir.path(), dir.path(), "../x").is_err());
+    }
+
+    #[test]
+    fn resolves_linked_worktree_to_source_project() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        init_repo(project.path());
+        let root = home.path().join("worktrees");
+
+        let created = ensure(project.path(), &root, "abc").unwrap();
+        let expected = fsutil::canonical_dir(project.path()).unwrap();
+        assert_eq!(source_project(&created.path), Some(expected));
+        assert_eq!(source_project(project.path()), None);
     }
 }

@@ -53,7 +53,8 @@ jobs:
             cp "target/release/$binary$suffix" "dist/$name/"
           done
           cp LICENSE "dist/$name/"
-          # The Claude adapter, pinned and checksummed, ships beside naftxd.
+          # The pinned, checksummed Claude adapter ships beside
+          # naftxd.
           scripts/fetch-claude-adapter.sh "dist/$name"
           cp -r third-party "dist/$name/"
           cd dist

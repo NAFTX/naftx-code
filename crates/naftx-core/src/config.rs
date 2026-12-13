@@ -6,6 +6,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::agent::PermissionMode;
 use crate::{CoreError, Result, fsutil};
 
 pub const FILE_NAME: &str = "config.toml";
@@ -19,6 +20,9 @@ pub struct Config {
     /// Set once the first-boot privacy choice has been recorded.
     pub privacy_prompt_answered: bool,
     pub theme: String,
+    /// The permission mode new threads start in, unless their project has its
+    /// own.
+    pub permission_mode: PermissionMode,
 }
 
 impl Default for Config {
@@ -27,6 +31,7 @@ impl Default for Config {
             telemetry_enabled: false,
             privacy_prompt_answered: false,
             theme: DEFAULT_THEME.to_owned(),
+            permission_mode: PermissionMode::FullAccess,
         }
     }
 }
@@ -62,6 +67,7 @@ mod tests {
         assert!(!config.telemetry_enabled);
         assert!(!config.privacy_prompt_answered);
         assert_eq!(config.theme, "naftx-night");
+        assert_eq!(config.permission_mode, PermissionMode::FullAccess);
     }
 
     #[test]

@@ -1,9 +1,9 @@
 //! The view model: a pure projection of daemon state, independent of GPUI.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use naftx_protocol::{
-    AgentState, Message, ServerEvent, Session, SessionInterface, Settings, Thread,
+    AgentState, Message, ServerEvent, Session, SessionInterface, Settings, Thread, TrustedProject,
 };
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -90,6 +90,8 @@ pub struct ViewState {
     pub sessions: Vec<Session>,
     /// What each agent session is doing, by session id.
     pub agents: HashMap<String, AgentState>,
+    /// Canonical paths of explicitly trusted projects.
+    pub trusted_projects: HashSet<String>,
 }
 
 impl ViewState {
@@ -118,6 +120,31 @@ impl ViewState {
         // Whatever was running may have changed by the time we are back.
         self.sessions.clear();
         self.agents.clear();
+        self.trusted_projects.clear();
+    }
+
+    pub fn replace_trusted_projects(&mut self, projects: Vec<TrustedProject>) {
+        self.trusted_projects = projects.into_iter().map(|p| p.project_path).collect();
+    }
+
+    pub fn is_project_trusted(&self, project_path: &str) -> bool {
+        self.trusted_projects.contains(project_path)
+    }
+
+    /// Groups threads by `project_path`, preserving most-recently-active order.
+    pub fn project_groups(&self) -> Vec<(&str, Vec<&Thread>)> {
+        let mut groups: Vec<(&str, Vec<&Thread>)> = Vec::new();
+        for thread in &self.threads {
+            if let Some((_, list)) = groups
+                .iter_mut()
+                .find(|(path, _)| *path == thread.project_path.as_str())
+            {
+                list.push(thread);
+            } else {
+                groups.push((thread.project_path.as_str(), vec![thread]));
+            }
+        }
+        groups
     }
 
     pub fn replace_sessions(&mut self, sessions: Vec<Session>) {
@@ -148,17 +175,40 @@ impl ViewState {
         self.agent_session(self.selected.as_deref()?)
     }
 
+    /// The selected thread's agent state, whether idle or mid-turn.
+    pub fn selected_agent_state(&self) -> Option<&AgentState> {
+        self.agents.get(&self.selected_agent()?.id)
+    }
+
     /// The selected thread's agent turn, if there is anything of it to show.
     pub fn live_turn(&self) -> Option<&AgentState> {
-        let state = self.agents.get(&self.selected_agent()?.id)?;
-        let visible = state.busy || !state.text.is_empty() || !state.permissions.is_empty();
+        let state = self.selected_agent_state()?;
+        let visible = state.busy
+            || !state.text.is_empty()
+            || !state.thought.is_empty()
+            || !state.tools.is_empty()
+            || !state.plan.is_empty()
+            || !state.permissions.is_empty();
         visible.then_some(state)
     }
 
+    #[cfg(test)]
     pub fn needs_approval(&self, thread_id: &str) -> bool {
+        self.pending_approvals(thread_id) > 0
+    }
+
+    pub fn pending_approvals(&self, thread_id: &str) -> usize {
         self.agents
             .values()
-            .any(|state| state.thread_id == thread_id && !state.permissions.is_empty())
+            .filter(|state| state.thread_id == thread_id)
+            .map(|state| state.permissions.len())
+            .sum()
+    }
+
+    pub fn agent_busy(&self, thread_id: &str) -> bool {
+        self.agents
+            .values()
+            .any(|state| state.thread_id == thread_id && state.busy)
     }
 
     /// Applies a fetched agent state unless newer changes have already arrived.
@@ -238,6 +288,11 @@ impl ViewState {
                     return Effect::LoadMessages;
                 }
             }
+            ServerEvent::ThreadUpdated { thread } => {
+                if let Some(existing) = self.threads.iter_mut().find(|t| t.id == thread.id) {
+                    *existing = thread;
+                }
+            }
             ServerEvent::ThreadDeleted { thread_id } => {
                 let mut remaining = std::mem::take(&mut self.threads);
                 remaining.retain(|thread| thread.id != thread_id);
@@ -272,10 +327,22 @@ impl ViewState {
                     return Effect::LoadAgent(session_id);
                 }
             }
-            // Terminal output is not rendered by this app yet.
+            ServerEvent::ProjectTrustChanged {
+                project_path,
+                trusted,
+                ..
+            } => {
+                if trusted {
+                    self.trusted_projects.insert(project_path);
+                } else {
+                    self.trusted_projects.remove(&project_path);
+                }
+            }
             ServerEvent::Ready { .. }
             | ServerEvent::SessionOutput { .. }
             | ServerEvent::Pong
+            | ServerEvent::GitCheckpoint { .. }
+            | ServerEvent::GitChanged { .. }
             | ServerEvent::Error { .. } => {}
         }
         Effect::None
@@ -292,6 +359,7 @@ mod tests {
             telemetry_enabled: false,
             privacy_prompt_answered: answered,
             theme: "naftx-night".into(),
+            default_permission_mode: Default::default(),
             do_not_track: false,
         }
     }
@@ -303,6 +371,9 @@ mod tests {
             project_path: "/p".into(),
             created_at_ms: 0,
             updated_at_ms: updated,
+            provider: None,
+            permission_mode: Default::default(),
+            plan: false,
         }
     }
 
@@ -313,6 +384,8 @@ mod tests {
             role: Role::User,
             body: id.into(),
             created_at_ms: at,
+            provider: None,
+            model: None,
         }
     }
 

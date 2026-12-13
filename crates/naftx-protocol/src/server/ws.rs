@@ -121,10 +121,7 @@ async fn serve(state: Arc<AppState>, mut socket: WebSocket) {
                     match serde_json::from_str(text.as_str()) {
                         Ok(message) => handle(&state, message).await,
                         Err(err) => Some(ServerEvent::Error {
-                            error: crate::ApiError {
-                                code: "invalid".into(),
-                                message: err.to_string(),
-                            },
+                            error: crate::ApiError::new("invalid", err.to_string()),
                         }),
                     }
                 }

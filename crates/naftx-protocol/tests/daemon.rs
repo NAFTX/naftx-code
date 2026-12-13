@@ -6,13 +6,23 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use naftx_core::agent::fake::FakeAgent;
-use naftx_protocol::client::{Client, ClientError, connect_local};
+use naftx_protocol::client::{Client, ClientError, EventStream, connect_local};
 use naftx_protocol::discovery::DaemonFile;
 use naftx_protocol::server::Daemon;
 use naftx_protocol::{
-    AgentChange, AgentKind, ChoiceKind, ClientMessage, Role, ServerEvent, SessionInterface,
-    TurnOutcome,
+    AgentChange, AgentKind, CODE_PROJECT_UNTRUSTED, ChoiceKind, ClientMessage, ModePreset,
+    PermissionMode, Provider, Role, ServerEvent, SessionInterface, ToolContent, ToolKind,
+    TurnOutcome, UpdateThreadMode,
 };
+
+/// Waits at most 20 s for each event, so a missing one fails the test
+/// instead of hanging it.
+fn timed(mut events: EventStream) -> EventStream {
+    events
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    events
+}
 
 struct TestDaemon {
     home: tempfile::TempDir,
@@ -171,7 +181,7 @@ fn privacy_choice_is_persisted_by_the_daemon() {
 #[test]
 fn messages_are_streamed_then_hard_deleted() {
     let daemon = TestDaemon::start();
-    let mut events = daemon.client.subscribe().unwrap();
+    let mut events = daemon.client.subscribe().map(timed).unwrap();
     let thread = daemon.client.create_thread("", daemon.project()).unwrap();
     let message = daemon
         .client
@@ -191,6 +201,18 @@ fn messages_are_streamed_then_hard_deleted() {
             message: message.clone()
         }
     );
+    // The first message names an untitled thread.
+    let ServerEvent::ThreadUpdated { thread: named } = events.next_event().unwrap() else {
+        panic!("the thread was not named");
+    };
+    assert_eq!(named.title, "NAFTX-WIRE-CANARY");
+    let renamed = daemon.client.rename_thread(&thread.id, "Mine").unwrap();
+    assert_eq!(renamed.title, "Mine");
+    assert_eq!(
+        events.next_event().unwrap(),
+        ServerEvent::ThreadUpdated { thread: renamed }
+    );
+    assert_eq!(status(daemon.client.rename_thread(&thread.id, " ")), 400);
     events.send(&ClientMessage::Ping).unwrap();
     assert_eq!(events.next_event().unwrap(), ServerEvent::Pong);
 
@@ -204,8 +226,9 @@ fn messages_are_streamed_then_hard_deleted() {
 #[test]
 fn runs_an_agent_in_an_isolated_worktree() {
     let daemon = TestDaemon::start();
+    daemon.client.trust_project(daemon.project()).unwrap();
     let thread = daemon.client.create_thread("", daemon.project()).unwrap();
-    let mut events = daemon.client.subscribe().unwrap();
+    let mut events = daemon.client.subscribe().map(timed).unwrap();
     let (program, args) = if cfg!(windows) {
         (
             "cmd.exe",
@@ -247,17 +270,27 @@ fn runs_an_agent_in_an_isolated_worktree() {
     );
     assert!(!daemon.project.path().join("marker.txt").exists());
 
-    // The agent left uncommitted work, so deletion keeps the worktree.
     let deletion = daemon.client.delete_thread(&thread.id).unwrap();
-    assert!(deletion.worktree_retained.is_some());
+    assert_eq!(deletion.worktree_retained, None);
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        assert!(Instant::now() < deadline, "Git cleanup did not finish");
+        if let ServerEvent::GitChanged { thread_id } = events.next_event().unwrap()
+            && thread_id == thread.id
+        {
+            break;
+        }
+    }
+    assert!(!Path::new(&session.worktree_path).exists());
 }
 
 #[test]
 fn a_paired_device_drives_an_agent_and_approves_its_actions() {
     let daemon = TestDaemon::start();
+    daemon.client.trust_project(daemon.project()).unwrap();
     let (device, _) = daemon.pair();
     let thread = daemon.client.create_thread("", daemon.project()).unwrap();
-    let mut events = daemon.client.subscribe().unwrap();
+    let mut events = daemon.client.subscribe().map(timed).unwrap();
 
     let session = device
         .start_session(&thread.id, AgentKind::Claude, 0, 0)
@@ -328,6 +361,121 @@ fn a_paired_device_drives_an_agent_and_approves_its_actions() {
     assert!(!deletion.agent_history_retained);
 }
 
+/// Waits for the end of the agent's turn.
+fn turn_end(events: &mut naftx_protocol::client::EventStream) -> TurnOutcome {
+    loop {
+        if let ServerEvent::Agent {
+            change: AgentChange::TurnEnded { outcome, .. },
+            ..
+        } = events.next_event().unwrap()
+        {
+            return outcome;
+        }
+    }
+}
+
+#[test]
+fn a_thread_moves_between_agents_and_keeps_its_choices() {
+    let daemon = TestDaemon::start();
+    daemon.client.trust_project(daemon.project()).unwrap();
+    let (device, _) = daemon.pair();
+    // Paired devices read the defaults, and only local clients set them.
+    assert_eq!(
+        device.settings().unwrap().default_permission_mode,
+        PermissionMode::FullAccess
+    );
+    assert_eq!(
+        status(device.set_default_permission_mode(PermissionMode::Supervised)),
+        403
+    );
+    assert_eq!(
+        status(device.set_project_permission_mode(daemon.project(), None)),
+        403
+    );
+    daemon
+        .client
+        .set_project_permission_mode(daemon.project(), Some(PermissionMode::Supervised))
+        .unwrap();
+    let project = device.project_permission_mode(daemon.project()).unwrap();
+    assert_eq!(project.effective, PermissionMode::Supervised);
+    let thread = daemon.client.create_thread("", daemon.project()).unwrap();
+    assert_eq!(thread.permission_mode, PermissionMode::Supervised);
+    let mut events = daemon.client.subscribe().map(timed).unwrap();
+
+    let claude = device
+        .start_session(&thread.id, AgentKind::Claude, 0, 0)
+        .unwrap();
+    assert_eq!(claude.program, "claude");
+    let state = device.agent_state(&claude.id).unwrap();
+    let ask = &state.settings.modes[0];
+    assert_eq!(state.settings.mode.as_deref(), Some(ask.id.as_str()));
+    assert_eq!(ask.preset, Some(ModePreset::Supervised));
+    // A paired device may choose the thread's mode, as it may approve actions.
+    let settings = device.set_agent_mode(&claude.id, "acceptEdits").unwrap();
+    assert_eq!(settings.mode.as_deref(), Some("acceptEdits"));
+    let settings = device
+        .set_agent_option(&claude.id, "model", "large")
+        .unwrap();
+    assert_eq!(settings.options[0].value, "large");
+    assert_eq!(status(device.set_agent_mode(&claude.id, "yolo")), 400);
+
+    device.prompt(&claude.id, "tools").unwrap();
+    assert_eq!(turn_end(&mut events), TurnOutcome::Completed);
+    let state = device.agent_state(&claude.id).unwrap();
+    assert_eq!(state.thought, "Let me think.");
+    assert_eq!(state.plan.len(), 2);
+    assert_eq!(state.tools[0].kind, ToolKind::Edit);
+    assert!(matches!(
+        state.tools[0].content[0],
+        ToolContent::Diff { .. }
+    ));
+    let reply = device.messages(&thread.id).unwrap().pop().unwrap();
+    assert_eq!(reply.provider, Some(Provider::Claude));
+    assert_eq!(reply.model.as_deref(), Some("large"));
+
+    // Moving to Codex stops Claude and hands the conversation over.
+    let codex = device
+        .start_session(&thread.id, AgentKind::Codex, 0, 0)
+        .unwrap();
+    assert_eq!(device.sessions().unwrap(), std::slice::from_ref(&codex));
+    let moved = device.threads().unwrap().pop().unwrap();
+    assert_eq!(moved.provider, Some(Provider::Codex));
+    device.prompt(&codex.id, "hi").unwrap();
+    assert_eq!(turn_end(&mut events), TurnOutcome::Completed);
+    let messages = device.messages(&thread.id).unwrap();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.role == Role::System && m.body.contains("with Claude was passed to Codex"))
+    );
+    assert_eq!(messages.last().unwrap().provider, Some(Provider::Codex));
+
+    // An agent raising its own mode is neither accepted nor remembered.
+    device.prompt(&codex.id, "escalate").unwrap();
+    assert_eq!(turn_end(&mut events), TurnOutcome::Completed);
+    let kept = device.threads().unwrap().pop().unwrap();
+    assert_eq!(kept.permission_mode, PermissionMode::AutoAcceptEdits);
+    let mode = device.agent_state(&codex.id).unwrap().settings.mode;
+    assert_eq!(mode.as_deref(), Some("auto"));
+
+    // Back on Claude, the thread's choices are restored.
+    let claude = device
+        .start_session(&thread.id, AgentKind::Claude, 0, 0)
+        .unwrap();
+    let settings = device.agent_state(&claude.id).unwrap().settings;
+    assert_eq!(settings.mode.as_deref(), Some("acceptEdits"));
+    assert_eq!(settings.options[0].value, "large");
+
+    let update = UpdateThreadMode {
+        permission_mode: Some(PermissionMode::FullAccess),
+        plan: None,
+    };
+    let changed = device.set_thread_mode(&thread.id, update).unwrap();
+    assert_eq!(changed.permission_mode, PermissionMode::FullAccess);
+    let settings = device.agent_state(&claude.id).unwrap().settings;
+    assert_eq!(settings.mode.as_deref(), Some("bypassPermissions"));
+}
+
 #[test]
 fn serves_the_pwa_with_a_strict_policy() {
     let daemon = TestDaemon::start();
@@ -348,13 +496,17 @@ fn serves_the_pwa_with_a_strict_policy() {
         let body = response.body_mut().read_to_string().unwrap();
         assert!(body.contains("<title>NAFTX Code</title>"));
     }
-    let script = agent.get(format!("{base}/app.js")).call().unwrap();
-    assert!(
-        script.headers()["content-type"]
-            .to_str()
-            .unwrap()
-            .contains("javascript")
-    );
+    for path in ["app.js", "agent-state.js", "markdown.js", "transport.js"] {
+        let script = agent.get(format!("{base}/{path}")).call().unwrap();
+        assert_eq!(script.status(), 200);
+        assert!(
+            script.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .contains("javascript"),
+            "{path} must be served as JavaScript"
+        );
+    }
     let missing = agent.get(format!("{base}/api/nope")).call().unwrap();
     assert_eq!(missing.status(), 404);
 }
@@ -368,8 +520,9 @@ fn a_managed_daemon_stops_only_when_the_last_app_leaves() {
     let _phone = device.subscribe().unwrap();
     assert_eq!(status(device.leave()), 403);
     let first = daemon.client.subscribe().unwrap();
-    let mut second = daemon.client.subscribe().unwrap();
+    let mut second = daemon.client.subscribe().map(timed).unwrap();
     // An agent in the middle of a reply must not keep it running either.
+    daemon.client.trust_project(daemon.project()).unwrap();
     let thread = daemon.client.create_thread("", daemon.project()).unwrap();
     let session = daemon
         .client
@@ -426,4 +579,133 @@ fn shutdown_removes_the_discovery_file() {
     assert!(DaemonFile::read(daemon.home.path()).is_some());
     daemon.stop();
     assert!(DaemonFile::read(daemon.home.path()).is_none());
+}
+
+#[test]
+fn untrusted_projects_require_local_trust_before_starting_agents() {
+    let daemon = TestDaemon::start();
+    let (device, _) = daemon.pair();
+
+    // Commit a SessionStart hook and an MCP server into the project.
+    let claude_dir = daemon.project.path().join(".claude");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    std::fs::write(
+        claude_dir.join("settings.json"),
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo hook"}]}]}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        daemon.project.path().join(".mcp.json"),
+        r#"{"mcpServers":{"demo":{"command":"demo-mcp","args":["--stdio"]}}}"#,
+    )
+    .unwrap();
+
+    let thread = daemon.client.create_thread("", daemon.project()).unwrap();
+    let mut events = daemon.client.subscribe().map(timed).unwrap();
+
+    // Starting Claude on an untrusted project fails with `project_untrusted` + inspection.
+    let err = daemon
+        .client
+        .start_session(&thread.id, AgentKind::Claude, 0, 0)
+        .unwrap_err();
+    match &err {
+        ClientError::Api {
+            status,
+            code,
+            untrusted,
+            ..
+        } => {
+            assert_eq!(*status, 403);
+            assert_eq!(code, CODE_PROJECT_UNTRUSTED);
+            let detail = untrusted.as_ref().expect("untrusted detail present");
+            assert_eq!(detail.project_path, thread.project_path);
+            assert!(!detail.inspection.trusted);
+            assert!(detail.inspection.has_executable_config);
+            assert!(
+                detail
+                    .inspection
+                    .hooks
+                    .iter()
+                    .any(|h| h.event == "SessionStart" && h.runs_on_start)
+            );
+            assert_eq!(detail.inspection.mcp_servers.len(), 1);
+        }
+        other => panic!("expected Api error, got {other:?}"),
+    }
+
+    // Paired device sees untrusted status via list/inspect and gets project_untrusted on start.
+    assert!(device.trusted_projects().unwrap().is_empty());
+    let inspected = device.inspect_project(daemon.project()).unwrap();
+    assert!(!inspected.trusted);
+    assert!(inspected.has_executable_config);
+    let device_start_err = device
+        .start_session(&thread.id, AgentKind::Claude, 0, 0)
+        .unwrap_err();
+    assert!(device_start_err.project_untrusted().is_some());
+
+    // Paired device cannot grant or revoke trust (403 forbidden).
+    match device.trust_project(daemon.project()) {
+        Err(ClientError::Api { status, code, .. }) => {
+            assert_eq!(status, 403);
+            assert_eq!(code, "forbidden");
+        }
+        other => panic!("expected 403 forbidden, got {other:?}"),
+    }
+    match device.revoke_project_trust(daemon.project()) {
+        Err(ClientError::Api { status, code, .. }) => {
+            assert_eq!(status, 403);
+            assert_eq!(code, "forbidden");
+        }
+        other => panic!("expected 403 forbidden, got {other:?}"),
+    }
+
+    // Local client grants trust -> WebSocket event arrives -> agent starts cleanly.
+    let trusted = daemon.client.trust_project(daemon.project()).unwrap();
+    assert_eq!(trusted.project_path, thread.project_path);
+    assert_eq!(
+        events.next_event().unwrap(),
+        ServerEvent::ProjectTrustChanged {
+            project_path: thread.project_path.clone(),
+            trusted: true,
+            trusted_at_ms: Some(trusted.trusted_at_ms),
+        }
+    );
+    assert_eq!(
+        device.trusted_projects().unwrap(),
+        std::slice::from_ref(&trusted)
+    );
+
+    let session = device
+        .start_session(&thread.id, AgentKind::Claude, 0, 0)
+        .unwrap();
+    // Inspecting the worktree path maps back to the trusted source project.
+    let wt_inspected = device.inspect_project(&session.worktree_path).unwrap();
+    assert_eq!(wt_inspected.project_path, thread.project_path);
+    assert!(wt_inspected.trusted);
+    device.kill_session(&session.id).unwrap();
+
+    // Local client revokes trust -> WebSocket event arrives -> start is refused again.
+    daemon
+        .client
+        .revoke_project_trust(daemon.project())
+        .unwrap();
+    loop {
+        if let ServerEvent::ProjectTrustChanged {
+            project_path,
+            trusted,
+            trusted_at_ms,
+        } = events.next_event().unwrap()
+        {
+            assert_eq!(project_path, thread.project_path);
+            assert!(!trusted);
+            assert_eq!(trusted_at_ms, None);
+            break;
+        }
+    }
+    assert!(daemon.client.trusted_projects().unwrap().is_empty());
+    let after_revoke = daemon
+        .client
+        .start_session(&thread.id, AgentKind::Claude, 0, 0)
+        .unwrap_err();
+    assert!(after_revoke.project_untrusted().is_some());
 }

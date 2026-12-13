@@ -141,3 +141,55 @@ fn pairing_refuses_a_cleartext_public_address() {
     assert!(!result.status.success());
     assert!(!String::from_utf8_lossy(&result.stdout).contains("#pair="));
 }
+
+#[test]
+fn trust_cli_inspects_grants_lists_and_revokes_projects() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let claude = project.path().join(".claude");
+    std::fs::create_dir_all(&claude).unwrap();
+    std::fs::write(
+        claude.join("settings.json"),
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo cli-hook"}]}]}}"#,
+    )
+    .unwrap();
+    let project_str = project.path().to_str().unwrap();
+
+    let port = free_port();
+    let _stop = StopOnDrop(home.path(), port);
+
+    // Non-TTY `naftx <path>` on an untrusted project prints inspection and refuses.
+    let open_refused = naftx(home.path(), port, &[project_str]);
+    assert!(!open_refused.status.success());
+    let open_stdout = String::from_utf8_lossy(&open_refused.stdout);
+    assert!(open_stdout.contains("[RUNS ON START]"), "{open_stdout}");
+    assert!(open_stdout.contains("echo cli-hook"), "{open_stdout}");
+
+    // Non-TTY `naftx trust <path>` without `--yes` prints inspection and refuses.
+    let trust_refused = naftx(home.path(), port, &["trust", project_str]);
+    assert!(!trust_refused.status.success());
+    let trust_stderr = String::from_utf8_lossy(&trust_refused.stderr);
+    assert!(trust_stderr.contains("--yes"), "{trust_stderr}");
+
+    // `naftx trust <path> --yes` grants trust.
+    let granted = naftx(home.path(), port, &["trust", project_str, "--yes"]);
+    assert!(granted.status.success(), "{granted:?}");
+    let granted_stdout = String::from_utf8_lossy(&granted.stdout);
+    assert!(granted_stdout.contains("Trusted "), "{granted_stdout}");
+
+    // `naftx trust list` shows the trusted project.
+    let listed = naftx(home.path(), port, &["trust", "list"]);
+    assert!(listed.status.success(), "{listed:?}");
+    let listed_stdout = String::from_utf8_lossy(&listed.stdout);
+    assert!(
+        !listed_stdout.contains("No trusted projects."),
+        "{listed_stdout}"
+    );
+
+    // `naftx trust revoke <path>` removes trust.
+    let revoked = naftx(home.path(), port, &["trust", "revoke", project_str]);
+    assert!(revoked.status.success(), "{revoked:?}");
+    let listed_after = naftx(home.path(), port, &["trust", "list"]);
+    assert!(listed_after.status.success(), "{listed_after:?}");
+    assert!(String::from_utf8_lossy(&listed_after.stdout).contains("No trusted projects."));
+}
