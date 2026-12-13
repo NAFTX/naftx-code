@@ -75,6 +75,7 @@ pub(super) fn router(state: Arc<AppState>) -> Router {
         .route("/sessions/{session}/mode", put(set_mode))
         .route("/sessions/{session}/options", put(set_option))
         .merge(super::git::routes())
+        .merge(super::modes::routes())
         .route("/shutdown", post(shutdown))
         .route("/leave", post(leave))
         .route("/events", any(ws::upgrade))

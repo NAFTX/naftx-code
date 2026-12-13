@@ -3,8 +3,9 @@ use std::sync::Arc;
 use naftx_protocol::client::Client;
 
 use crate::records::{
-    AgentControls, AgentSnapshot, ChatMessage, DaemonHealth, FfiError, ProjectInspection,
-    RunningSession, SupportedAgent, ThreadRemoval, ThreadSummary, TrustedProject,
+    AgentControls, AgentSnapshot, ChatMessage, DaemonHealth, FfiError, PermissionLevel,
+    ProjectInspection, ProjectPermission, RunningSession, SupportedAgent, ThreadRemoval,
+    ThreadSummary, TrustedProject,
 };
 
 type Result<T> = std::result::Result<T, FfiError>;
@@ -42,6 +43,46 @@ impl NaftxClient {
 
     pub fn health(&self) -> Result<DaemonHealth> {
         Ok(self.inner.health()?.into())
+    }
+
+    /// The permission mode new threads start in, unless their project has its
+    /// own.
+    pub fn default_permission_mode(&self) -> Result<PermissionLevel> {
+        Ok(self.inner.settings()?.default_permission_mode.into())
+    }
+
+    /// Local clients only.
+    pub fn set_default_permission_mode(&self, mode: PermissionLevel) -> Result<()> {
+        self.inner.set_default_permission_mode(mode.into())?;
+        Ok(())
+    }
+
+    pub fn project_permission_mode(&self, path: String) -> Result<ProjectPermission> {
+        Ok(self.inner.project_permission_mode(&path)?.into())
+    }
+
+    /// Sets, or with no mode removes, a project's default. Local clients only.
+    pub fn set_project_permission_mode(
+        &self,
+        path: String,
+        mode: Option<PermissionLevel>,
+    ) -> Result<ProjectPermission> {
+        let mode = mode.map(Into::into);
+        Ok(self.inner.set_project_permission_mode(&path, mode)?.into())
+    }
+
+    /// Changes a thread's permission mode, whether it is planning, or both.
+    pub fn set_thread_mode(
+        &self,
+        thread_id: String,
+        permission_mode: Option<PermissionLevel>,
+        plan: Option<bool>,
+    ) -> Result<ThreadSummary> {
+        let update = naftx_protocol::UpdateThreadMode {
+            permission_mode: permission_mode.map(Into::into),
+            plan,
+        };
+        Ok(self.inner.set_thread_mode(&thread_id, update)?.into())
     }
 
     pub fn list_threads(&self) -> Result<Vec<ThreadSummary>> {

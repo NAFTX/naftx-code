@@ -61,6 +61,10 @@ pub struct ThreadSummary {
     pub updated_at_ms: i64,
     /// The agent last started for the thread.
     pub agent: Option<SupportedAgent>,
+    /// What the thread's agent may do without asking.
+    pub permission_mode: PermissionLevel,
+    /// The agent plans and does not change anything.
+    pub plan: bool,
 }
 
 impl From<wire::Thread> for ThreadSummary {
@@ -72,6 +76,8 @@ impl From<wire::Thread> for ThreadSummary {
             created_at_ms: thread.created_at_ms,
             updated_at_ms: thread.updated_at_ms,
             agent: thread.provider.map(Into::into),
+            permission_mode: thread.permission_mode.into(),
+            plan: thread.plan,
         }
     }
 }
@@ -639,6 +645,54 @@ impl From<wire::ProjectInspection> for ProjectInspection {
             claude_skills: report.claude_skills,
             codex_files: report.codex_files,
             warnings: report.warnings,
+        }
+    }
+}
+
+/// What an agent may do without asking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PermissionLevel {
+    Supervised,
+    AutoAcceptEdits,
+    FullAccess,
+}
+
+impl From<wire::PermissionMode> for PermissionLevel {
+    fn from(mode: wire::PermissionMode) -> Self {
+        match mode {
+            wire::PermissionMode::Supervised => Self::Supervised,
+            wire::PermissionMode::AutoAcceptEdits => Self::AutoAcceptEdits,
+            wire::PermissionMode::FullAccess => Self::FullAccess,
+        }
+    }
+}
+
+impl From<PermissionLevel> for wire::PermissionMode {
+    fn from(mode: PermissionLevel) -> Self {
+        match mode {
+            PermissionLevel::Supervised => Self::Supervised,
+            PermissionLevel::AutoAcceptEdits => Self::AutoAcceptEdits,
+            PermissionLevel::FullAccess => Self::FullAccess,
+        }
+    }
+}
+
+/// What a project's new threads start in.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ProjectPermission {
+    pub project_path: String,
+    /// The project's own choice, if it has one.
+    pub permission_mode: Option<PermissionLevel>,
+    /// The project's choice, or else the global default.
+    pub effective: PermissionLevel,
+}
+
+impl From<wire::ProjectPermissionMode> for ProjectPermission {
+    fn from(found: wire::ProjectPermissionMode) -> Self {
+        Self {
+            project_path: found.project_path,
+            permission_mode: found.permission_mode.map(Into::into),
+            effective: found.effective.into(),
         }
     }
 }

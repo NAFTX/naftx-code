@@ -300,6 +300,7 @@ mod tests {
             telemetry_enabled: false,
             privacy_prompt_answered: answered,
             theme: "naftx-night".into(),
+            default_permission_mode: Default::default(),
             do_not_track: false,
         }
     }
@@ -312,6 +313,8 @@ mod tests {
             created_at_ms: 0,
             updated_at_ms: updated,
             provider: None,
+            permission_mode: Default::default(),
+            plan: false,
         }
     }
 

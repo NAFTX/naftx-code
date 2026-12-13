@@ -9,6 +9,7 @@ mod convert;
 mod error;
 mod git;
 mod lifetime;
+mod modes;
 mod pwa;
 mod routes;
 mod trust;

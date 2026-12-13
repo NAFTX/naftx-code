@@ -28,6 +28,8 @@ pub(super) fn thread(record: ThreadRecord) -> Thread {
         created_at_ms: record.created_at_ms,
         updated_at_ms: record.updated_at_ms,
         provider: record.agent.map(provider),
+        permission_mode: super::modes::mode(record.permission_mode),
+        plan: record.plan,
     }
 }
 
@@ -259,6 +261,7 @@ pub(super) fn settings(config: Config) -> Settings {
         telemetry_enabled: config.telemetry_enabled,
         privacy_prompt_answered: config.privacy_prompt_answered,
         theme: config.theme,
+        default_permission_mode: super::modes::mode(config.permission_mode),
         do_not_track: std::env::var_os("DO_NOT_TRACK").is_some_and(|value| value == "1"),
     }
 }
