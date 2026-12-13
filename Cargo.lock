@@ -4040,7 +4040,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "naftx-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -4054,7 +4054,7 @@ dependencies = [
 
 [[package]]
 name = "naftx-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "agent-client-protocol",
  "git2",
@@ -4075,7 +4075,7 @@ dependencies = [
 
 [[package]]
 name = "naftx-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -4089,7 +4089,7 @@ dependencies = [
 
 [[package]]
 name = "naftx-extensions"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "junction",
  "keyring",
@@ -4102,7 +4102,7 @@ dependencies = [
 
 [[package]]
 name = "naftx-ffi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "naftx-protocol",
  "thiserror 2.0.21",
@@ -4111,7 +4111,7 @@ dependencies = [
 
 [[package]]
 name = "naftx-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "getrandom 0.4.3",
