@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="theme-color" content="#08080a">
   <meta name="color-scheme" content="dark">
   <title>NAFTX Code</title>
@@ -11,11 +11,17 @@
   <link rel="stylesheet" href="/app.css">
 </head>
 <body>
-  <header>
+  <header class="topbar">
     <button id="back" type="button" hidden>Back</button>
     <h1 id="title">NAFTX Code</h1>
     <span id="status" role="status">Offline</span>
   </header>
+
+  <aside id="approval-banner" class="approval-banner" hidden>
+    <span id="approval-count" role="status"></span>
+    <button id="review-approvals" type="button">Review</button>
+  </aside>
+  <p id="error" role="alert" hidden></p>
 
   <main>
     <section id="unpaired" hidden>
@@ -29,21 +35,38 @@
     </section>
 
     <section id="threads" hidden>
+      <h2>Threads</h2>
       <ul id="thread-list"></ul>
       <p id="no-threads" hidden>No threads yet. Run <code>naftx .</code> inside a project.</p>
     </section>
 
     <section id="conversation" hidden>
-      <ol id="messages"></ol>
+      <div id="agent-bar" class="agent-bar">
+        <p id="agent-status" role="status"></p>
+        <button id="start-agent" type="button">Start Claude</button>
+        <button id="cancel-turn" type="button" hidden>Cancel turn</button>
+        <button id="stop-agent" type="button" hidden>Stop session</button>
+      </div>
+      <div id="transcript" class="transcript" tabindex="0" aria-label="Conversation">
+        <p id="history-status" role="status"></p>
+        <ol id="messages" aria-label="Messages"></ol>
+        <section id="live-turn" class="live-turn" aria-label="Current agent turn" hidden>
+          <div id="live-reply" class="markdown" hidden></div>
+          <ul id="tool-list" aria-label="Tool calls" hidden></ul>
+          <section id="approvals" aria-labelledby="approvals-heading" hidden>
+            <h2 id="approvals-heading" tabindex="-1">Approval requests</h2>
+            <div id="permission-list"></div>
+          </section>
+          <p id="turn-outcome" role="status" hidden></p>
+        </section>
+      </div>
       <form id="composer">
-        <input id="draft" placeholder="Message" autocomplete="off" aria-label="Message">
-        <button type="submit">Send</button>
+        <textarea id="draft" rows="2" placeholder="Message the agent" aria-label="Prompt for the agent"></textarea>
+        <button id="send" type="submit">Send</button>
       </form>
     </section>
-
-    <p id="error" role="alert" hidden></p>
   </main>
 
-  <script src="/app.js" defer></script>
+  <script src="/app.js" type="module"></script>
 </body>
 </html>
