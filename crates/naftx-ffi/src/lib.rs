@@ -5,6 +5,7 @@
 //! `naftx-protocol` so that the wire crate stays free of binding concerns.
 
 mod client;
+mod git;
 mod records;
 
 pub use client::NaftxClient;
@@ -13,6 +14,11 @@ pub use records::{
     FfiError, HookEntry, MessageRole, PermissionRule, ProjectInspection, ProjectMcpServer,
     RunningSession, SessionKind, SupportedAgent, ThreadRemoval, ThreadSummary, ToolCallState,
     ToolCallSummary, TrustedProject,
+};
+
+pub use git::{
+    GitBranchStatus, GitCommit, GitDiff, GitDiffHunk, GitDiffLine, GitDiffTarget, GitFileChange,
+    GitFileDiff, GitLineKind, GitPullRequest, GitPushResult, GitTurn,
 };
 
 uniffi::setup_scaffolding!();

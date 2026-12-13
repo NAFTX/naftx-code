@@ -13,6 +13,10 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use crate::trust::TrustedProject;
 use crate::{CoreError, Result};
 
+mod turns;
+
+pub use turns::TurnRecord;
+
 pub const FILE_NAME: &str = "naftx.db";
 
 const SCHEMA_V1: &str = "
@@ -351,6 +355,10 @@ fn migrate(conn: &Connection) -> Result<()> {
     }
     if version < 2 {
         conn.execute_batch(SCHEMA_V2)?;
+    }
+    if version < 3 {
+        conn.execute_batch(turns::SCHEMA)?;
+        conn.pragma_update(None, "user_version", 3)?;
     }
     Ok(())
 }

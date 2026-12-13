@@ -12,7 +12,7 @@ type Result<T> = std::result::Result<T, FfiError>;
 /// A connection to one paired daemon.
 #[derive(uniffi::Object)]
 pub struct NaftxClient {
-    inner: Client,
+    pub(crate) inner: Client,
     token: String,
 }
 

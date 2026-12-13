@@ -45,7 +45,10 @@ pub fn ensure(project: &Path, worktrees_dir: &Path, id: &str) -> Result<Worktree
         Ok(existing) => existing,
         Err(_) => {
             let head = repo.head()?.peel_to_commit()?;
-            repo.branch(&worktree.branch, &head, false)?
+            let branch = repo.branch(&worktree.branch, &head, false)?;
+            // Diffs against the base and pull requests need to know it later.
+            crate::git::ops::record_base(&repo, &worktree.branch)?;
+            branch
         }
     };
     let mut options = WorktreeAddOptions::new();

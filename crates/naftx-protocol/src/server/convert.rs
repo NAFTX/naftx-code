@@ -172,6 +172,10 @@ pub(super) fn event(event: EngineEvent) -> Option<ServerEvent> {
             trusted,
             trusted_at_ms,
         },
+        EngineEvent::GitCheckpoint(turn) => ServerEvent::GitCheckpoint {
+            checkpoint: super::git::checkpoint(turn),
+        },
+        EngineEvent::GitChanged { thread_id } => ServerEvent::GitChanged { thread_id },
         EngineEvent::Agent(update) => agent_update(update),
         EngineEvent::Session(SessionEvent::Started(info)) => ServerEvent::SessionStarted {
             session: session(info),

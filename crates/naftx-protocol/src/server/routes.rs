@@ -66,6 +66,7 @@ pub(super) fn router(state: Arc<AppState>) -> Router {
             post(answer_permission),
         )
         .route("/sessions/{session}/cancel", post(cancel_turn))
+        .merge(super::git::routes())
         .route("/shutdown", post(shutdown))
         .route("/leave", post(leave))
         .route("/events", any(ws::upgrade))

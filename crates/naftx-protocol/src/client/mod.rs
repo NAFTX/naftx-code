@@ -1,6 +1,7 @@
 //! Blocking client for `naftxd`. Call it from a background thread.
 
 mod detach;
+mod git;
 mod local;
 mod stream;
 mod trust;

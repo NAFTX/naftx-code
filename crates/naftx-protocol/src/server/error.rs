@@ -84,6 +84,10 @@ impl From<CoreError> for Failure {
                     CoreError::Pty(_) => (StatusCode::UNPROCESSABLE_ENTITY, "terminal"),
                     CoreError::Agent(_) => (StatusCode::UNPROCESSABLE_ENTITY, "agent"),
                     CoreError::Busy => (StatusCode::CONFLICT, "busy"),
+                    CoreError::Branch(git) => match super::git::failure(git) {
+                        Some(mapped) => mapped,
+                        None => return Self::internal(other),
+                    },
                     _ => return Self::internal(other),
                 };
                 Self::new(status, code, other.to_string())

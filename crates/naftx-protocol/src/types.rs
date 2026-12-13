@@ -254,6 +254,14 @@ pub enum ServerEvent {
         seq: u64,
         change: AgentChange,
     },
+    /// A worktree checkpoint was taken at the start or end of an agent turn.
+    GitCheckpoint {
+        checkpoint: TurnCheckpoint,
+    },
+    /// A thread's files, branch or remote changed; fetch its [`GitStatus`] again.
+    GitChanged {
+        thread_id: String,
+    },
     /// The client fell behind and events were dropped; it should reload.
     Lagged {
         skipped: u64,
@@ -265,9 +273,11 @@ pub enum ServerEvent {
 }
 
 mod agent;
+mod git;
 mod trust;
 
 pub use agent::*;
+pub use git::*;
 pub use trust::*;
 
 #[cfg(test)]
