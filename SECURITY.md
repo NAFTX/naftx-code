@@ -29,7 +29,7 @@ A change that breaks any of these is a security bug.
 | Claude and Codex are started in the mode that asks before acting, or not at all. NAFTX never approves an action by itself. | `naftx-core/src/agent/` | `agent/tests.rs` |
 | No agent or terminal session starts in a project until a local client explicitly trusts its canonical source project root. Inspection reads only files inside the project. | `naftx-core/src/trust.rs`, `naftx-core/src/daemon.rs`, `naftx-protocol/src/server/trust.rs` | `trust.rs`, `daemon.rs`, `tests/daemon.rs` |
 | NAFTX offers no Claude or Codex sign-in and reads no agent credentials. | `naftx-core/src/agent/process.rs` | none |
-| The bundled Claude and Codex adapters are pinned versions with pinned checksums. | `scripts/fetch-claude-adapter.sh`, `scripts/fetch-codex-adapter.sh` | none |
+| The bundled Claude adapter has a pinned version and checksum. Codex runs via the user-installed `codex app-server` on PATH. | `scripts/fetch-claude-adapter.sh`, `naftx-core/src/agent/process.rs` | none |
 | The desktop app does not link storage, git, PTY or keychain code. | crate dependencies | `naftx-desktop/tests/boundaries.rs` |
 | `unsafe` is confined to FFI scaffolding and one Windows handle-inheritance call. | crate lint settings | compiler |
 
@@ -41,7 +41,7 @@ home directory can control the daemon.
 **Paired devices** can read and delete threads and messages, create threads for
 directories on the host, inspect project trust status, start the built-in agents
 in already-trusted projects, type into running terminal sessions, send prompts
-to Claude and approve its actions. **Treat pairing a device as granting it code
+to Claude and Codex and approve their actions. **Treat pairing a device as granting it code
 execution on the host.**
 Paired devices cannot change settings, grant or revoke project trust, pair or
 revoke devices, stop the daemon, or launch arbitrary programs directly. Revoke a
@@ -57,9 +57,9 @@ daemon never treats a loopback address as proof of identity.
 
 - Hard deletion covers NAFTX's database. It cannot erase copies held by
   filesystem snapshots, backups, SSD wear levelling, or an agent's own history.
-- Deleting a thread also asks Claude to delete its transcripts of that thread,
+- Deleting a thread also asks each agent to delete its transcripts of that thread,
   and reports when it could not. Deleting a single message does not remove it
-  from Claude's transcript.
+  from an agent?s transcript.
 - Asking before acting is Claude's behaviour, not a sandbox. Allow rules in your
   Claude settings still apply without asking, as does any lasting permission you
   grant from an approval.
@@ -70,7 +70,12 @@ daemon never treats a loopback address as proof of identity.
   already-trusted repository can change those files without re-prompting.
   Revoke trust at any time with `naftx trust revoke <path>`.
 - Prompts and the files Claude reads are sent to Anthropic by Claude itself,
-  under your own account. NAFTX sends nothing.
+  under your own account. Codex sends prompts and context to its configured
+  provider. Install Codex on PATH and run `codex login` before using it.
+- Codex Supervised uses untrusted-command approval with a workspace-write
+  sandbox. Codex can allow safe commands and workspace edits without a prompt.
+  Auto-accept edits uses on-request approval. Full access disables the sandbox
+  and approval prompts. NAFTX explicitly routes approval requests to the user.
 - Deleting a thread keeps its git worktree if it holds uncommitted work, and
   always keeps its `naftx/<id>` branch.
 - On Windows, files in the NAFTX home rely on the permissions inherited from the
