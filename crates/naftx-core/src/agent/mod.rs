@@ -6,6 +6,7 @@
 mod connection;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;
+mod kind;
 mod process;
 mod state;
 mod turn;
@@ -18,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
+pub use kind::AgentKind;
 pub use process::{ADAPTER_ENV, AgentBackend, AgentConnection, AgentProcess, ClaudeBackend};
 pub use state::{
     AgentChange, AgentState, AgentUpdate, ChoiceKind, PermissionChoice, PermissionPrompt,

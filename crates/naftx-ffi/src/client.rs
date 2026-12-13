@@ -57,6 +57,10 @@ impl NaftxClient {
         Ok(self.inner.delete_thread(&thread_id)?.into())
     }
 
+    pub fn rename_thread(&self, thread_id: String, title: String) -> Result<ThreadSummary> {
+        Ok(self.inner.rename_thread(&thread_id, &title)?.into())
+    }
+
     pub fn list_messages(&self, thread_id: String) -> Result<Vec<ChatMessage>> {
         let messages = self.inner.messages(&thread_id)?;
         Ok(messages.into_iter().map(Into::into).collect())

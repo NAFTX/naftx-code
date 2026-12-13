@@ -22,8 +22,9 @@ use super::error::{Failure, blocking};
 use super::{AppState, convert, lifetime, pwa, ws};
 use crate::{
     AgentKind, AgentPrompt, AgentState, CreateThread, Device, Health, Message, PROTOCOL_VERSION,
-    PairRequest, PairResponse, PairingCode, PermissionAnswer, PostMessage, SERVICE_NAME, Session,
-    SessionInput, SessionSize, Settings, StartSession, Thread, ThreadDeletion, UpdateTelemetry,
+    PairRequest, PairResponse, PairingCode, PermissionAnswer, PostMessage, RenameThread,
+    SERVICE_NAME, Session, SessionInput, SessionSize, Settings, StartSession, Thread,
+    ThreadDeletion, UpdateTelemetry,
 };
 
 type Reply<T> = Result<Json<T>, Failure>;
@@ -40,7 +41,10 @@ pub(super) fn router(state: Arc<AppState>) -> Router {
         .route("/devices", get(devices))
         .route("/devices/{device}", delete(revoke_device))
         .route("/threads", get(threads).post(create_thread))
-        .route("/threads/{thread}", delete(delete_thread))
+        .route(
+            "/threads/{thread}",
+            delete(delete_thread).patch(rename_thread),
+        )
         .route(
             "/threads/{thread}/messages",
             get(messages).post(post_message),
@@ -178,6 +182,19 @@ async fn delete_thread(
             .map(|path| path.display().to_string()),
         agent_history_retained: deletion.agent_history_retained,
     }))
+}
+
+async fn rename_thread(
+    _: Principal,
+    State(state): App,
+    Path(thread_id): Path<String>,
+    Json(request): Json<RenameThread>,
+) -> Reply<Thread> {
+    let record = blocking(&state, move |engine| {
+        engine.rename_thread(&thread_id, &request.title)
+    })
+    .await?;
+    Ok(Json(convert::thread(record)))
 }
 
 async fn messages(

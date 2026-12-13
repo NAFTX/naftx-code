@@ -200,6 +200,10 @@ pub enum ServerEvent {
     ThreadCreated {
         thread: Thread,
     },
+    /// A thread was renamed, by a person or from its first message.
+    ThreadUpdated {
+        thread: Thread,
+    },
     ThreadDeleted {
         thread_id: String,
     },
@@ -243,8 +247,10 @@ pub enum ServerEvent {
 }
 
 mod agent;
+mod thread;
 
 pub use agent::*;
+pub use thread::*;
 
 #[cfg(test)]
 mod tests {

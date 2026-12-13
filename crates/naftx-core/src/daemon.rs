@@ -13,7 +13,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::agent::{
-    AgentBackend, AgentEvent, AgentManager, AgentState, AgentUpdate, ClaudeBackend,
+    AgentBackend, AgentEvent, AgentKind, AgentManager, AgentState, AgentUpdate, ClaudeBackend,
 };
 use crate::config::{self, Config};
 use crate::db::{self, Db, DeviceRecord, MessageRecord, Role, ThreadRecord};
@@ -23,15 +23,26 @@ use crate::{CoreError, Result, fsutil, telemetry, worktree};
 const EVENT_CAPACITY: usize = 1024;
 const MAX_TITLE_BYTES: usize = 512;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Titles taken from a first message are cut to this many characters.
+const AUTO_TITLE_CHARS: usize = 60;
 
 #[derive(Debug, Clone)]
 pub enum EngineEvent {
     ThreadCreated(ThreadRecord),
-    ThreadDeleted { thread_id: String },
+    /// A thread was renamed.
+    ThreadUpdated(ThreadRecord),
+    ThreadDeleted {
+        thread_id: String,
+    },
     MessageAdded(MessageRecord),
-    MessageDeleted { thread_id: String, id: String },
+    MessageDeleted {
+        thread_id: String,
+        id: String,
+    },
     SettingsChanged(Config),
-    DeviceRevoked { device_id: String },
+    DeviceRevoked {
+        device_id: String,
+    },
     Session(SessionEvent),
     Agent(AgentUpdate),
 }
@@ -100,6 +111,16 @@ fn relay(db: &Db, events: &broadcast::Sender<EngineEvent>, event: AgentEvent) {
     };
     // Sending fails only when nobody is subscribed.
     let _ = events.send(event);
+}
+
+/// A title made from the first line of a message, if it has any words.
+fn title_from(body: &str) -> Option<String> {
+    let line = body.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(match line.char_indices().nth(AUTO_TITLE_CHARS) {
+        Some((end, _)) => format!("{}…", line[..end].trim_end()),
+        None => line,
+    })
 }
 
 fn require_text(field: &str, value: &str, max: usize) -> Result<()> {
@@ -204,9 +225,10 @@ impl Engine {
     }
 
     /// Creates a thread for a project directory. An empty title defaults to the
-    /// directory name.
+    /// directory name until the first message from the user names it.
     pub fn create_thread(&self, title: &str, project_path: &Path) -> Result<ThreadRecord> {
         let project = fsutil::canonical_dir(project_path)?;
+        let title_is_default = title.trim().is_empty();
         let title = match title.trim() {
             "" => project
                 .file_name()
@@ -222,10 +244,32 @@ impl Engine {
             project_path: project.display().to_string(),
             created_at_ms: now,
             updated_at_ms: now,
+            title_is_default,
         };
         self.db.insert_thread(&thread)?;
         self.emit(EngineEvent::ThreadCreated(thread.clone()));
         Ok(thread)
+    }
+
+    /// Gives a thread a title of the person's choosing.
+    pub fn rename_thread(&self, id: &str, title: &str) -> Result<ThreadRecord> {
+        let title = title.trim();
+        require_text("title", title, MAX_TITLE_BYTES)?;
+        self.db.rename_thread(id, title)?;
+        let thread = self.db.thread(id)?;
+        self.emit(EngineEvent::ThreadUpdated(thread.clone()));
+        Ok(thread)
+    }
+
+    /// Names a thread that still has its placeholder title after a message.
+    fn title_from_message(&self, thread_id: &str, body: &str) -> Result<()> {
+        let Some(title) = title_from(body) else {
+            return Ok(());
+        };
+        if self.db.replace_default_title(thread_id, &title)? {
+            self.emit(EngineEvent::ThreadUpdated(self.db.thread(thread_id)?));
+        }
+        Ok(())
     }
 
     fn thread_lock(&self, thread_id: &str) -> Arc<Mutex<()>> {
@@ -250,7 +294,10 @@ impl Engine {
         let agent_history_retained = !history.is_empty()
             && self
                 .agents
-                .delete_history(&self.home, &history)
+                .delete_history(
+                    &self.home,
+                    &history.into_iter().map(|(_, id)| id).collect::<Vec<_>>(),
+                )
                 .inspect_err(|err| eprintln!("naftxd: agent history was kept: {err}"))
                 .is_err();
         self.db.delete_thread(id)?;
@@ -276,6 +323,9 @@ impl Engine {
         let message = message_record(thread_id, role, body);
         self.db.insert_message(&message)?;
         self.emit(EngineEvent::MessageAdded(message.clone()));
+        if role == Role::User {
+            self.title_from_message(thread_id, body)?;
+        }
         Ok(message)
     }
 
@@ -349,7 +399,8 @@ impl Engine {
         require_text("message", text, MAX_BODY_BYTES)?;
         let (thread_id, agent_session_id) = self.agents.identify(session_id)?;
         self.agents.prompt(session_id, text, || {
-            self.db.add_agent_session(&thread_id, &agent_session_id)?;
+            self.db
+                .add_agent_session(&thread_id, AgentKind::Claude, &agent_session_id)?;
             self.add_message(&thread_id, Role::User, text)
         })
     }
@@ -460,6 +511,10 @@ mod tests {
         ));
         assert!(matches!(
             events.try_recv(),
+            Ok(EngineEvent::ThreadUpdated(_))
+        ));
+        assert!(matches!(
+            events.try_recv(),
             Ok(EngineEvent::ThreadDeleted { .. })
         ));
     }
@@ -476,6 +531,52 @@ mod tests {
 
         assert_eq!(deletion.worktree_retained, Some(worktree.path.clone()));
         assert!(worktree.path.join("work.txt").is_file());
+    }
+
+    #[test]
+    fn the_first_message_names_an_untitled_thread() {
+        let (_home, project, engine) = engine();
+        let thread = engine.create_thread(" ", project.path()).unwrap();
+        assert!(thread.title_is_default);
+        let mut events = engine.subscribe();
+
+        let long = format!("\n  Fix   the {}\nsecond line", "very ".repeat(20));
+        engine.add_message(&thread.id, Role::User, &long).unwrap();
+        let named = engine.thread(&thread.id).unwrap();
+        assert!(named.title.starts_with("Fix the very"));
+        assert!(named.title.ends_with('…'));
+        assert_eq!(named.title.chars().count(), AUTO_TITLE_CHARS + 1);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(EngineEvent::MessageAdded(_))
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(EngineEvent::ThreadUpdated(updated)) if updated == named
+        ));
+
+        // Only the first message names it.
+        engine.add_message(&thread.id, Role::User, "other").unwrap();
+        assert_eq!(engine.thread(&thread.id).unwrap().title, named.title);
+    }
+
+    #[test]
+    fn renaming_keeps_a_chosen_title() {
+        let (_home, project, engine) = engine();
+        let thread = engine.create_thread("", project.path()).unwrap();
+        let renamed = engine.rename_thread(&thread.id, "  Mine ").unwrap();
+        assert_eq!(renamed.title, "Mine");
+        engine.add_message(&thread.id, Role::User, "hello").unwrap();
+        assert_eq!(engine.thread(&thread.id).unwrap().title, "Mine");
+        assert!(engine.rename_thread(&thread.id, " ").is_err());
+        assert!(matches!(
+            engine.rename_thread("missing", "x"),
+            Err(CoreError::NotFound(_))
+        ));
+
+        let titled = engine.create_thread("Given", project.path()).unwrap();
+        engine.add_message(&titled.id, Role::User, "hello").unwrap();
+        assert_eq!(engine.thread(&titled.id).unwrap().title, "Given");
     }
 
     #[test]

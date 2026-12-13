@@ -14,8 +14,8 @@ use ureq::http::Response;
 
 use crate::{
     AgentKind, AgentPrompt, AgentState, ApiError, CreateThread, Device, Health, Message,
-    PairRequest, PairResponse, PairingCode, PermissionAnswer, PostMessage, Session, SessionInput,
-    SessionSize, Settings, StartSession, Thread, ThreadDeletion, UpdateTelemetry,
+    PairRequest, PairResponse, PairingCode, PermissionAnswer, PostMessage, RenameThread, Session,
+    SessionInput, SessionSize, Settings, StartSession, Thread, ThreadDeletion, UpdateTelemetry,
 };
 
 pub use detach::spawn_detached;
@@ -220,6 +220,19 @@ impl Client {
             .build()
             .header("authorization", self.bearer())
             .call();
+        json(response.map_err(transport)?)
+    }
+
+    /// Gives a thread a title of the person's choosing.
+    pub fn rename_thread(&self, thread_id: &str, title: &str) -> Result<Thread> {
+        let path = format!("/api/threads/{}", segment(thread_id)?);
+        let body = RenameThread {
+            title: title.to_owned(),
+        };
+        let request = self.agent.patch(self.url(&path));
+        let response = request
+            .header("authorization", self.bearer())
+            .send_json(&body);
         json(response.map_err(transport)?)
     }
 

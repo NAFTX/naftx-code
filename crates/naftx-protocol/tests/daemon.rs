@@ -191,6 +191,18 @@ fn messages_are_streamed_then_hard_deleted() {
             message: message.clone()
         }
     );
+    // The first message names an untitled thread.
+    let ServerEvent::ThreadUpdated { thread: named } = events.next_event().unwrap() else {
+        panic!("the thread was not named");
+    };
+    assert_eq!(named.title, "NAFTX-WIRE-CANARY");
+    let renamed = daemon.client.rename_thread(&thread.id, "Mine").unwrap();
+    assert_eq!(renamed.title, "Mine");
+    assert_eq!(
+        events.next_event().unwrap(),
+        ServerEvent::ThreadUpdated { thread: renamed }
+    );
+    assert_eq!(status(daemon.client.rename_thread(&thread.id, " ")), 400);
     events.send(&ClientMessage::Ping).unwrap();
     assert_eq!(events.next_event().unwrap(), ServerEvent::Pong);
 

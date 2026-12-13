@@ -151,6 +151,9 @@ pub(super) fn event(event: EngineEvent) -> Option<ServerEvent> {
         EngineEvent::ThreadCreated(record) => ServerEvent::ThreadCreated {
             thread: thread(record),
         },
+        EngineEvent::ThreadUpdated(record) => ServerEvent::ThreadUpdated {
+            thread: thread(record),
+        },
         EngineEvent::ThreadDeleted { thread_id } => ServerEvent::ThreadDeleted { thread_id },
         EngineEvent::MessageAdded(record) => ServerEvent::MessageAdded {
             message: message(record),
