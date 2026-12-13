@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 
 use async_channel::Receiver;
 use gpui::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
-    Subscription, Window, div,
+    AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, Styled as _, Subscription, Window, div,
 };
 use naftx_protocol::client::{Client, ClientError};
 use naftx_protocol::{AgentKind, Message, SessionInterface};
@@ -14,6 +14,7 @@ use crate::backend::Update;
 use crate::state::{Effect, ListChange, ShownMessages, ViewState};
 use crate::ui::list::MessageList;
 use crate::ui::text_input::{TextInputEvent, TextInputState};
+use crate::ui::{FocusNext, FocusPrev};
 use crate::{theme, views};
 
 /// A message box. Each thread has its own, so that unsent text, the cursor and
@@ -49,6 +50,7 @@ pub struct Shell {
     shown_messages: usize,
     /// Whether the list ends in a row for the agent's turn.
     shown_live: bool,
+    root_focus: FocusHandle,
 }
 
 impl Shell {
@@ -59,6 +61,13 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Self {
         let idle_composer = Self::composer(window, cx);
+        let scroller = MessageList::new(0);
+        let handle = cx.entity().downgrade();
+        scroller.set_scroll_handler(move |_, _, cx| {
+            let _ = handle.update(cx, |_, cx| cx.notify());
+        });
+        let root_focus = cx.focus_handle();
+        window.focus(&root_focus, cx);
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(update) = updates.recv().await {
                 if this
@@ -72,7 +81,7 @@ impl Shell {
         .detach();
         Self {
             state: ViewState::default(),
-            scroller: MessageList::new(0),
+            scroller,
             notice: None,
             busy: false,
             starting: None,
@@ -85,6 +94,7 @@ impl Shell {
             shown: ShownMessages::default(),
             shown_messages: 0,
             shown_live: false,
+            root_focus,
         }
     }
 
@@ -431,8 +441,9 @@ impl Shell {
         let agent = self.state.selected_agent().map(|s| s.id.clone());
         self.busy = true;
         self.notice = None;
-        // Cleared now, and restored below if the daemon rejects it.
-        input.update(cx, |draft, cx| draft.set_value("", window, cx));
+        // Cleared now without adding an undo step, and restored below if the
+        // daemon rejects it.
+        input.update(cx, |draft, cx| draft.clear_for_send(window, cx));
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -523,6 +534,10 @@ impl Render for Shell {
             .relative()
             .flex()
             .size_full()
+            .key_context("Workspace")
+            .track_focus(&self.root_focus)
+            .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
+            .on_action(|_: &FocusPrev, window, cx| window.focus_prev(cx))
             .bg(theme::color(theme::BASE))
             .text_color(theme::color(theme::TEXT))
             .child(sidebar)

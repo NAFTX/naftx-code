@@ -58,7 +58,10 @@ pub fn pane(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement + use<> 
             Button::new("new-thread")
                 .label("New thread")
                 .primary()
-                .disabled(shell.state.connection != Connection::Online)
+                .disabled(
+                    shell.state.connection != Connection::Online
+                        || shell.state.needs_privacy_prompt(),
+                )
                 .on_click(cx.listener(|this, _, window, cx| this.new_thread(window, cx))),
         )
         .child(super::label("Threads"))

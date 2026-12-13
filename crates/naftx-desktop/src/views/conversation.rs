@@ -34,15 +34,30 @@ fn bubble(message: &Message) -> AnyElement {
 /// The messages, in a virtual list that stays at the newest one.
 fn transcript(shell: &Shell, cx: &mut Context<Shell>) -> AnyElement {
     let view = cx.entity();
-    shell
-        .scroller
-        .render(
+    let list =
+        shell.scroller.render(
             move |index, _, cx| match view.read(cx).state.messages.get(index) {
                 Some(message) => bubble(message),
                 // The row after the messages is the agent's turn in progress.
                 None => agent::turn(&view, cx),
             },
+        );
+    let jump = shell.scroller.is_scrolled_up().then(|| {
+        div().absolute().bottom_3().right_5().child(
+            Button::new("jump-to-latest")
+                .label("Jump to latest")
+                .primary()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.scroller.scroll_to_end();
+                    cx.notify();
+                })),
         )
+    });
+    div()
+        .relative()
+        .size_full()
+        .child(list)
+        .children(jump)
         .into_any_element()
 }
 

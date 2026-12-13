@@ -260,3 +260,48 @@ fn unsent_text_stays_with_its_thread(cx: &mut TestAppContext) {
     assert_eq!(typed(&shell, cx), "for a");
     shell.read_with(cx, |shell, _| assert!(!shell.composers.contains_key("b")));
 }
+
+#[gpui::test]
+fn privacy_modal_is_navigable_and_activatable_by_keyboard(cx: &mut TestAppContext) {
+    use gpui::{KeyDownEvent, KeyUpEvent, Keystroke};
+
+    cx.update(crate::ui::init);
+    let (_updates, receiver) = async_channel::unbounded();
+    let (shell, cx) = cx.add_window_view(|window, cx| Shell::new(receiver, None, window, cx));
+    shell.update_in(cx, |shell, window, cx| {
+        let settings = Settings {
+            telemetry_enabled: false,
+            privacy_prompt_answered: false,
+            theme: "naftx-night".into(),
+            do_not_track: false,
+        };
+        shell.state.connected(settings, vec![thread("a")]);
+        shell.sync(window, cx);
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |shell, _| {
+        assert!(shell.state.needs_privacy_prompt());
+        assert!(!shell.busy);
+    });
+
+    // Tab to the first choice, then Tab to the second, and activate with Space.
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    let keystroke = Keystroke::parse("space").unwrap();
+    cx.simulate_event(KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(KeyUpEvent { keystroke });
+    cx.run_until_parked();
+
+    shell.read_with(cx, |shell, _| {
+        assert!(
+            shell.busy,
+            "Space should activate the focused privacy choice"
+        );
+    });
+}
