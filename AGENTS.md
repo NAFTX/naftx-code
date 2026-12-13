@@ -21,7 +21,7 @@ Rust 2024 edition Cargo workspace (`resolver = "2"`):
 - `crates/naftx-extensions`: Unified Agent Skills (`SKILL.md` YAML frontmatter + progressive disclosure parser, symlink/config sync across `.agents/skills/`, `~/.claude/skills/`, `~/.codex/skills/`) and MCP server manager (stdio pooling + OS keychain secret injection via `keyring`).
 - `crates/naftx-protocol`: FFI-safe `serde` message protocol (plain `struct`s and `enum`s—no raw lifetimes or trait objects in public API) + `axum` HTTP/WebSocket server bound strictly to `127.0.0.1` with QR-code pairing tokens and `rust-embed` mobile PWA fallback.
 - `crates/naftx-ffi`: Thin `uniffi` (`0.32`, proc-macro mode, no `.udl` file) bindings crate (`crate-type = ["staticlib", "cdylib", "lib"]`) exposing `naftx-protocol` client methods to Swift/Kotlin.
-- `crates/naftx-desktop`: Native GPUI desktop client (`gpui-kit` / `gpui-component`) that connects to `naftxd` (auto-spawning it locally if not running). Must **never** access `git2`, `portable-pty`, `rusqlite`, or `keyring` directly—all mutations go through `naftx-protocol`.
+- `crates/naftx-desktop`: Native desktop client on the official GPUI (`gpui` + `gpui_platform`, with its own small widgets in `src/ui/`) that connects to `naftxd` (auto-spawning it locally if not running). Must **never** access `git2`, `portable-pty`, `rusqlite`, or `keyring` directly—all mutations go through `naftx-protocol`.
 - `crates/naftx-cli`: `clap` binary named `naftx` (`naftx .`, `naftx daemon`, `naftx mcp`, `naftx skill`, `naftx pair`).
 
 ---

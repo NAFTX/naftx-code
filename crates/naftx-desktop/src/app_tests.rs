@@ -1,6 +1,6 @@
 //! The real view in a headless window, with no daemon behind it.
 
-use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+use gpui::{Entity, TestAppContext, VisualTestContext};
 use naftx_protocol::{
     AgentChange, ChoiceKind, Message, PermissionChoice, PermissionRequest, Role, ServerEvent,
     Session, SessionInterface, Settings, Thread,
@@ -30,18 +30,9 @@ fn message(index: usize) -> Message {
 
 /// A window showing threads `a` and `b`, with `a` selected.
 fn open(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::theme::apply(cx);
-    });
+    cx.update(crate::ui::init);
     let (_updates, receiver) = async_channel::unbounded();
-    let mut shell = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Shell::new(receiver, None, window, cx));
-        shell = Some(view.clone());
-        gpui_kit::base::Root::new(view, window, cx)
-    });
-    let shell = shell.expect("the window built its view");
+    let (shell, cx) = cx.add_window_view(|window, cx| Shell::new(receiver, None, window, cx));
     shell.update_in(cx, |shell, window, cx| {
         let settings = Settings {
             telemetry_enabled: false,
@@ -61,8 +52,8 @@ fn open(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
 /// Whether the newest message is in view, and how many rows are above the view.
 fn scroll(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> (bool, usize) {
     cx.run_until_parked();
-    shell.read_with(cx, |shell, cx| {
-        let scroller = shell.scroller.read(cx);
+    shell.read_with(cx, |shell, _| {
+        let scroller = &shell.scroller;
         (
             !scroller.is_scrolled_up(),
             scroller.logical_scroll_top().item_ix,
@@ -77,7 +68,7 @@ fn receive(shell: &Entity<Shell>, cx: &mut VisualTestContext, index: usize) {
     });
 }
 
-#[gpui_kit::test]
+#[gpui::test]
 fn the_message_list_follows_new_messages(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx);
     shell.update_in(cx, |shell, window, cx| {
@@ -96,7 +87,7 @@ fn the_message_list_follows_new_messages(cx: &mut TestAppContext) {
     assert!(now_above > above, "the view did not move down");
 }
 
-#[gpui_kit::test]
+#[gpui::test]
 fn reading_history_is_not_interrupted_but_sending_jumps_down(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx);
     shell.update_in(cx, |shell, window, cx| {
@@ -106,10 +97,9 @@ fn reading_history_is_not_interrupted_but_sending_jumps_down(cx: &mut TestAppCon
         shell.sync(window, cx);
     });
     scroll(&shell, cx);
-    shell.update_in(cx, |shell, _, cx| {
-        shell
-            .scroller
-            .update(cx, |scroller, cx| scroller.scroll_to_item(0, cx));
+    shell.update(cx, |shell, cx| {
+        shell.scroller.scroll_to_item(0);
+        cx.notify();
     });
     assert_eq!(scroll(&shell, cx), (false, 0));
 
@@ -144,10 +134,10 @@ fn agent(shell: &Entity<Shell>, cx: &mut VisualTestContext, seq: u64, change: Ag
 }
 
 fn rows(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> usize {
-    shell.read_with(cx, |shell, cx| shell.scroller.read(cx).item_count())
+    shell.read_with(cx, |shell, _| shell.scroller.item_count())
 }
 
-#[gpui_kit::test]
+#[gpui::test]
 fn an_agent_turn_stays_in_view_below_the_messages(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx);
     shell.update_in(cx, |shell, window, cx| {
@@ -212,7 +202,7 @@ fn an_agent_turn_stays_in_view_below_the_messages(cx: &mut TestAppContext) {
     assert_eq!(rows(&shell, cx), shown);
 }
 
-#[gpui_kit::test]
+#[gpui::test]
 fn text_is_kept_while_the_agent_is_replying(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx);
     let session = Session {
@@ -246,7 +236,7 @@ fn type_text(shell: &Entity<Shell>, cx: &mut VisualTestContext, text: &str) {
     });
 }
 
-#[gpui_kit::test]
+#[gpui::test]
 fn unsent_text_stays_with_its_thread(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx);
     type_text(&shell, cx, "for a");

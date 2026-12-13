@@ -1,8 +1,6 @@
 //! Left pane: threads.
 
-use gpui_kit::component::Disableable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::{
+use gpui::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, div, px,
 };
@@ -10,6 +8,7 @@ use gpui_kit::{
 use crate::app::Shell;
 use crate::state::Connection;
 use crate::theme;
+use crate::ui::button::Button;
 
 pub fn pane(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement + use<> {
     let selected = shell.state.selected.as_deref();
@@ -20,7 +19,7 @@ pub fn pane(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement + use<> 
         });
         let id = thread.id.clone();
         div()
-            .id(gpui_kit::SharedString::from(thread.id.clone()))
+            .id(gpui::SharedString::from(thread.id.clone()))
             .px_3()
             .py_2()
             .rounded_md()

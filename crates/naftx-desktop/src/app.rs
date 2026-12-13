@@ -3,9 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use async_channel::Receiver;
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::message_scroller::MessageScrollerState;
-use gpui_kit::{
+use gpui::{
     AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
     Subscription, Window, div,
 };
@@ -14,12 +12,14 @@ use naftx_protocol::{AgentKind, Message, SessionInterface};
 
 use crate::backend::Update;
 use crate::state::{Effect, ListChange, ShownMessages, ViewState};
+use crate::ui::list::MessageList;
+use crate::ui::text_input::{TextInputEvent, TextInputState};
 use crate::{theme, views};
 
 /// A message box. Each thread has its own, so that unsent text, the cursor and
 /// undo history stay with the thread they were typed in.
 struct Composer {
-    input: Entity<InputState>,
+    input: Entity<TextInputState>,
     _on_enter: Subscription,
 }
 
@@ -27,7 +27,7 @@ pub struct Shell {
     pub state: ViewState,
     /// Scroll position of the message list. It follows new messages unless the
     /// reader has scrolled up.
-    pub scroller: Entity<MessageScrollerState>,
+    pub scroller: MessageList,
     /// The most recent failed action.
     pub notice: Option<String>,
     /// A message or privacy choice is on its way to the daemon.
@@ -59,7 +59,6 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Self {
         let idle_composer = Self::composer(window, cx);
-        let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(update) = updates.recv().await {
                 if this
@@ -73,7 +72,7 @@ impl Shell {
         .detach();
         Self {
             state: ViewState::default(),
-            scroller,
+            scroller: MessageList::new(0),
             notice: None,
             busy: false,
             starting: None,
@@ -90,11 +89,9 @@ impl Shell {
     }
 
     fn composer(window: &mut Window, cx: &mut Context<Self>) -> Composer {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Message this thread"));
-        let on_enter = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.send_message(window, cx);
-            }
+        let input = cx.new(|cx| TextInputState::new(cx).placeholder("Message this thread"));
+        let on_enter = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
+            TextInputEvent::Submit => this.send_message(window, cx),
         });
         Composer {
             input,
@@ -103,7 +100,7 @@ impl Shell {
     }
 
     /// The selected thread's message box.
-    pub fn draft(&self) -> &Entity<InputState> {
+    pub fn draft(&self) -> &Entity<TextInputState> {
         let selected = self.state.selected.as_ref();
         let composer = selected.and_then(|id| self.composers.get(id));
         &composer.unwrap_or(&self.idle_composer).input
@@ -127,29 +124,25 @@ impl Shell {
         let (had_live, live) = (self.shown_live, self.state.live_turn().is_some());
         let before = self.shown_messages;
         let after = self.state.messages.len();
-        self.scroller.update(cx, |scroller, cx| {
-            if let ListChange::Reset(rows) = change {
-                return scroller.reset(rows + usize::from(live), cx);
-            }
+        let scroller = &self.scroller;
+        if let ListChange::Reset(rows) = change {
+            scroller.reset(rows + usize::from(live));
+        } else {
             // The turn's row stays last, after the messages.
             if had_live && !live {
-                scroller.splice(before..before + 1, 0, cx);
+                scroller.splice(before..before + 1, 0);
             }
             match change {
                 ListChange::None | ListChange::Reset(_) => {}
-                ListChange::Append(rows) => {
-                    scroller.splice(before..before, rows, cx);
-                }
-                ListChange::Remove(index) => {
-                    scroller.splice(index..index + 1, 0, cx);
-                }
+                ListChange::Append(rows) => scroller.splice(before..before, rows),
+                ListChange::Remove(index) => scroller.splice(index..index + 1, 0),
             }
             if live && !had_live {
-                scroller.append(1, cx);
+                scroller.append(1);
             } else if live {
-                scroller.remeasure_items(after..after + 1, cx);
+                scroller.remeasure_items(after..after + 1);
             }
-        });
+        }
         self.shown_messages = after;
         self.shown_live = live;
         cx.notify();
@@ -487,8 +480,8 @@ impl Shell {
         self.state.add_message(message);
         self.sync(window, cx);
         if self.state.selected.as_deref() == Some(thread_id) {
-            self.scroller
-                .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
+            self.scroller.scroll_to_end();
+            cx.notify();
         }
     }
 
