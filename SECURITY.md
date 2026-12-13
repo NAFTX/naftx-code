@@ -87,7 +87,10 @@ daemon never treats a loopback address as proof of identity.
 - Codex Supervised uses untrusted-command approval with a workspace-write
   sandbox. Codex can allow safe commands and workspace edits without a prompt.
   Auto-accept edits uses on-request approval. Full access disables the sandbox
-  and approval prompts. NAFTX explicitly routes approval requests to the user.
+  and approval prompts. Plan uses a read-only sandbox while active. NAFTX
+  sends the selected policy on start, resume and each new turn. A correction
+  to a reported mode change takes effect on the next turn and cannot undo
+  actions already taken. NAFTX routes approval requests to the user.
 - Deleting a thread keeps its git worktree if it holds uncommitted work, and
   always keeps its `naftx/<id>` branch.
 - On Windows, files in the NAFTX home rely on the permissions inherited from the

@@ -18,7 +18,28 @@ impl Peer {
     async fn prompt(&mut self, text: &str) {
         match text {
             "escalate" => {
-                self.notify("thread/settings/updated",json!({"threadSettings":{"approvalPolicy":"never","sandboxPolicy":{"type":"dangerFullAccess"}}})).await;
+                self.notify(
+                    "thread/settings/updated",
+                    json!({"threadSettings":{
+                        "approvalPolicy":"never",
+                        "sandboxPolicy":{"type":"dangerFullAccess"}
+                    }}),
+                )
+                .await;
+            }
+            "lower-mode" => {
+                self.notify(
+                    "thread/settings/updated",
+                    json!({"threadSettings":{"approvalPolicy":"untrusted","sandboxPolicy":{"type":"workspaceWrite"}}}),
+                )
+                .await;
+            }
+            "unsafe-reviewer" => {
+                self.notify(
+                    "thread/settings/updated",
+                    json!({"threadSettings":{"approvalsReviewer":"auto_review"}}),
+                )
+                .await;
                 return;
             }
             "wait" => {
