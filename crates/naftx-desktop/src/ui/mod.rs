@@ -4,15 +4,9 @@ pub mod button;
 pub mod list;
 pub mod text_input;
 
-use gpui::{App, KeyBinding, actions};
-
-actions!(ui, [FocusNext, FocusPrev]);
+use gpui::App;
 
 /// Call once at startup, before opening a window.
 pub fn init(cx: &mut App) {
-    text_input::bind_keys(cx);
-    cx.bind_keys([
-        KeyBinding::new("tab", FocusNext, Some("!Terminal")),
-        KeyBinding::new("shift-tab", FocusPrev, Some("!Terminal")),
-    ]);
+    crate::keymap::bind_keys(cx);
 }

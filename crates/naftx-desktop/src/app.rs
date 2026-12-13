@@ -11,10 +11,10 @@ use naftx_protocol::client::{Client, ClientError};
 use naftx_protocol::{AgentKind, Message, SessionInterface};
 
 use crate::backend::Update;
+use crate::keymap::{FocusNext, FocusPrev, ToggleDiffPanel, ToggleSidebar, ToggleTerminalDrawer};
 use crate::state::{Effect, ListChange, ShownMessages, ViewState};
 use crate::ui::list::MessageList;
 use crate::ui::text_input::{TextInputEvent, TextInputState};
-use crate::ui::{FocusNext, FocusPrev};
 use crate::{theme, views};
 
 /// A message box. Each thread has its own, so that unsent text, the cursor and
@@ -39,6 +39,16 @@ pub struct Shell {
     pub answering: HashSet<String>,
     /// Agent sessions being stopped.
     pub stopping: HashSet<String>,
+    /// Thread awaiting delete confirmation in the sidebar.
+    pub confirm_delete_thread: Option<String>,
+    /// Threads currently being deleted.
+    pub deleting: HashSet<String>,
+    /// Project path whose sidebar context menu is open.
+    pub project_menu: Option<String>,
+    /// Panel visibility toggles (`mod+B`, `mod+D`, `mod+J`).
+    pub sidebar_open: bool,
+    pub diff_open: bool,
+    pub terminal_open: bool,
     client: Option<Client>,
     requested_thread: Option<String>,
     /// By thread id.
@@ -87,6 +97,12 @@ impl Shell {
             starting: None,
             answering: HashSet::new(),
             stopping: HashSet::new(),
+            confirm_delete_thread: None,
+            deleting: HashSet::new(),
+            project_menu: None,
+            sidebar_open: true,
+            diff_open: false,
+            terminal_open: false,
             client: None,
             requested_thread,
             composers: HashMap::new(),
@@ -165,6 +181,7 @@ impl Shell {
                 settings,
                 threads,
                 sessions,
+                trusted_projects,
             } => {
                 self.client = Some(client);
                 self.notice = None;
@@ -172,6 +189,7 @@ impl Shell {
                     self.state.selected = Some(id);
                 }
                 self.state.replace_sessions(sessions);
+                self.state.replace_trusted_projects(trusted_projects);
                 self.load_agents(window, cx);
                 self.state.connected(settings, threads)
             }
@@ -411,6 +429,12 @@ impl Shell {
                 }
             },
         };
+        self.new_thread_in(project, window, cx);
+    }
+
+    /// Starts a thread in a specific project directory.
+    pub fn new_thread_in(&mut self, project: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.project_menu = None;
         self.request(
             window,
             cx,
@@ -421,6 +445,113 @@ impl Shell {
                 this.select_thread(&id, window, cx);
             },
         );
+    }
+
+    pub fn request_delete_thread(&mut self, thread_id: &str, cx: &mut Context<Self>) {
+        self.confirm_delete_thread = Some(thread_id.to_owned());
+        cx.notify();
+    }
+
+    pub fn cancel_delete_thread(&mut self, cx: &mut Context<Self>) {
+        self.confirm_delete_thread = None;
+        cx.notify();
+    }
+
+    pub fn confirm_delete_thread_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(thread_id) = self.confirm_delete_thread.take() else {
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            cx.notify();
+            return;
+        };
+        if !self.deleting.insert(thread_id.clone()) {
+            return;
+        }
+        self.notice = None;
+        cx.spawn_in(window, async move |this, cx| {
+            let target = thread_id.clone();
+            let result = cx
+                .background_spawn(async move { client.delete_thread(&target) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.deleting.remove(&thread_id);
+                match result {
+                    Ok(deletion) => {
+                        let effect = this.state.apply(naftx_protocol::ServerEvent::ThreadDeleted {
+                            thread_id: deletion.thread_id,
+                        });
+                        if let Some(worktree) = deletion.worktree_retained {
+                            this.notice = Some(format!(
+                                "Thread deleted; worktree retained with uncommitted changes at {worktree}"
+                            ));
+                        }
+                        this.sync(window, cx);
+                        this.run(effect, window, cx);
+                    }
+                    Err(err) => {
+                        this.notice = Some(err.to_string());
+                        this.sync(window, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn toggle_project_menu(&mut self, project_path: &str, cx: &mut Context<Self>) {
+        if self.project_menu.as_deref() == Some(project_path) {
+            self.project_menu = None;
+        } else {
+            self.project_menu = Some(project_path.to_owned());
+        }
+        cx.notify();
+    }
+
+    pub fn revoke_project_trust(
+        &mut self,
+        project_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.project_menu = None;
+        self.notice = None;
+        let path = project_path.clone();
+        self.request(
+            window,
+            cx,
+            move |client| client.revoke_project_trust(&path),
+            move |this, (), _, _| {
+                this.state.trusted_projects.remove(&project_path);
+            },
+        );
+        cx.notify();
+    }
+
+    pub fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
+        cx.notify();
+    }
+
+    pub fn toggle_diff_panel(
+        &mut self,
+        _: &ToggleDiffPanel,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.diff_open = !self.diff_open;
+        cx.notify();
+    }
+
+    pub fn toggle_terminal_drawer(
+        &mut self,
+        _: &ToggleTerminalDrawer,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.terminal_open = !self.terminal_open;
+        cx.notify();
     }
 
     pub fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -523,9 +654,9 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let sidebar = views::sidebar::pane(self, cx);
+        let sidebar = self.sidebar_open.then(|| views::sidebar::pane(self, cx));
         let conversation = views::conversation::pane(self, cx);
-        let inspector = views::inspector::pane(self, cx);
+        let inspector = self.diff_open.then(|| views::inspector::pane(self, cx));
         let prompt = self
             .state
             .needs_privacy_prompt()
@@ -536,13 +667,16 @@ impl Render for Shell {
             .size_full()
             .key_context("Workspace")
             .track_focus(&self.root_focus)
+            .on_action(cx.listener(Self::toggle_sidebar))
+            .on_action(cx.listener(Self::toggle_diff_panel))
+            .on_action(cx.listener(Self::toggle_terminal_drawer))
             .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
             .on_action(|_: &FocusPrev, window, cx| window.focus_prev(cx))
             .bg(theme::color(theme::BASE))
             .text_color(theme::color(theme::TEXT))
-            .child(sidebar)
+            .children(sidebar)
             .child(conversation)
-            .child(inspector)
+            .children(inspector)
             .children(prompt)
     }
 }

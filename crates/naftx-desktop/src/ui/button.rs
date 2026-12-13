@@ -168,7 +168,7 @@ mod tests {
     };
 
     use super::Button;
-    use crate::ui::{FocusNext, FocusPrev};
+    use crate::keymap::{FocusNext, FocusPrev};
 
     struct Host {
         root: FocusHandle,

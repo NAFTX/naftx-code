@@ -5,6 +5,7 @@
 
 mod app;
 mod backend;
+mod keymap;
 mod state;
 mod theme;
 mod ui;

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
 use naftx_protocol::client::{Client, ClientError, ensure_daemon};
-use naftx_protocol::{ServerEvent, Session, Settings, Thread};
+use naftx_protocol::{ServerEvent, Session, Settings, Thread, TrustedProject};
 
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 
@@ -17,6 +17,7 @@ pub enum Update {
         settings: Settings,
         threads: Vec<Thread>,
         sessions: Vec<Session>,
+        trusted_projects: Vec<TrustedProject>,
     },
     Event(ServerEvent),
     Disconnected(String),
@@ -97,6 +98,7 @@ fn follow(home: &Path, link: &Link, updates: &Sender<Update>) -> Result<(), Clie
         settings: client.settings()?,
         threads: client.threads()?,
         sessions: client.sessions()?,
+        trusted_projects: client.trusted_projects().unwrap_or_default(),
         client,
     };
     if updates.send_blocking(connected).is_err() {

@@ -5,6 +5,7 @@ use naftx_protocol::{Message, Role};
 
 use super::agent;
 use crate::app::Shell;
+use crate::keymap::{ToggleDiffPanel, ToggleSidebar, ToggleTerminalDrawer};
 use crate::state::Connection;
 use crate::theme;
 use crate::ui::button::Button;
@@ -84,6 +85,36 @@ pub fn pane(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement + use<> 
         transcript(shell, cx)
     };
 
+    let sidebar_btn = Button::new("toggle-sidebar")
+        .label(if shell.sidebar_open {
+            "Hide"
+        } else {
+            "Threads"
+        })
+        .ghost()
+        .disabled(shell.state.needs_privacy_prompt())
+        .on_click(
+            cx.listener(|this, _, window, cx| this.toggle_sidebar(&ToggleSidebar, window, cx)),
+        );
+    let terminal_btn = if shell.terminal_open {
+        Button::new("toggle-terminal").label("Terminal").primary()
+    } else {
+        Button::new("toggle-terminal").label("Terminal").ghost()
+    }
+    .disabled(shell.state.needs_privacy_prompt())
+    .on_click(cx.listener(|this, _, window, cx| {
+        this.toggle_terminal_drawer(&ToggleTerminalDrawer, window, cx)
+    }));
+    let diff_btn = if shell.diff_open {
+        Button::new("toggle-diff").label("Diff").primary()
+    } else {
+        Button::new("toggle-diff").label("Diff").ghost()
+    }
+    .disabled(shell.state.needs_privacy_prompt())
+    .on_click(
+        cx.listener(|this, _, window, cx| this.toggle_diff_panel(&ToggleDiffPanel, window, cx)),
+    );
+
     div()
         .flex()
         .flex_col()
@@ -99,8 +130,11 @@ pub fn pane(shell: &Shell, cx: &mut Context<Shell>) -> impl IntoElement + use<> 
                 .py_2()
                 .border_b_1()
                 .border_color(theme::color(theme::BORDER))
+                .child(sidebar_btn)
                 .child(div().flex_1().min_w_0().truncate().child(title))
-                .children(control),
+                .children(control)
+                .child(terminal_btn)
+                .child(diff_btn),
         )
         .child(div().flex_1().min_h_0().child(messages))
         .children(shell.notice.as_ref().map(|notice| {

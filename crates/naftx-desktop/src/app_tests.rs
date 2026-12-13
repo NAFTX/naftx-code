@@ -305,3 +305,55 @@ fn privacy_modal_is_navigable_and_activatable_by_keyboard(cx: &mut TestAppContex
         );
     });
 }
+
+#[gpui::test]
+fn layout_toggles_respond_to_keymap_shortcuts(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx);
+    shell.read_with(cx, |shell, _| {
+        assert!(shell.sidebar_open);
+        assert!(!shell.diff_open);
+        assert!(!shell.terminal_open);
+    });
+
+    cx.simulate_keystrokes("secondary-b");
+    shell.read_with(cx, |shell, _| assert!(!shell.sidebar_open));
+    cx.simulate_keystrokes("secondary-b");
+    shell.read_with(cx, |shell, _| assert!(shell.sidebar_open));
+
+    cx.simulate_keystrokes("secondary-d");
+    shell.read_with(cx, |shell, _| assert!(shell.diff_open));
+
+    cx.simulate_keystrokes("secondary-j");
+    shell.read_with(cx, |shell, _| assert!(shell.terminal_open));
+}
+
+#[gpui::test]
+fn thread_delete_requires_confirmation_and_can_be_cancelled(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx);
+    shell.update(cx, |shell, cx| shell.request_delete_thread("b", cx));
+    cx.run_until_parked();
+    shell.read_with(cx, |shell, _| {
+        assert_eq!(shell.confirm_delete_thread.as_deref(), Some("b"));
+        assert_eq!(
+            shell.state.threads.len(),
+            2,
+            "must not delete before confirmation"
+        );
+    });
+
+    shell.update(cx, |shell, cx| shell.cancel_delete_thread(cx));
+    cx.run_until_parked();
+    shell.read_with(cx, |shell, _| {
+        assert!(shell.confirm_delete_thread.is_none());
+        assert_eq!(shell.state.threads.len(), 2);
+    });
+
+    // Confirming clears the pending prompt and attempts deletion.
+    shell.update_in(cx, |shell, window, cx| {
+        shell.request_delete_thread("b", cx);
+        shell.confirm_delete_thread_now(window, cx);
+    });
+    shell.read_with(cx, |shell, _| {
+        assert!(shell.confirm_delete_thread.is_none());
+    });
+}
