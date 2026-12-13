@@ -30,6 +30,8 @@ pub enum CoreError {
     NotFound(&'static str),
     #[error("invalid input: {0}")]
     Invalid(String),
+    #[error(transparent)]
+    Branch(#[from] crate::git::GitError),
     #[error("worktree {} has uncommitted changes", .0.display())]
     DirtyWorktree(PathBuf),
 }

@@ -10,6 +10,7 @@ pub mod daemon;
 pub mod db;
 pub mod error;
 pub mod fsutil;
+pub mod git;
 pub mod pty;
 pub mod telemetry;
 pub mod worktree;
